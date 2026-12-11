@@ -1,0 +1,66 @@
+# voxpad workspace. Canonical plan: ROADMAP.md. Pins are law (Appendix B).
+[workspace]
+resolver = "2"
+members = ["voxpad-core", "."]
+
+[workspace.dependencies]
+voxpad-core = { path = "voxpad-core" }
+
+# --- audited pins (roxel-proven / audit-verified) ---
+bevy = { version = "0.20", default-features = false, features = [
+    "default_app",
+    "std",
+    "multi_threaded",
+    "bevy_winit",
+    "x11",
+    "wayland",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_pbr",
+    "bevy_gizmos_render",
+    "bevy_log",
+    "png",
+    "tonemapping_luts",
+] }
+bevy_egui = { version = "0.43.1", default-features = false, features = [
+    "manage_clipboard",
+    "open_url",
+    "default_fonts",
+    "render",
+] }
+bevy_panorbit_camera = { version = "0.36", features = ["bevy_egui"] }
+block-mesh = "0.2"
+ndshape = "0.3"
+
+# --- utility deps: resolved through the committed lockfile ---
+glam = "0.33"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ron = "0.12"
+zstd = "0.13"
+
+[package]
+name = "voxpad"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Slim micro-voxel structure editor and stamp-pack exporter for Voxterra"
+
+[dependencies]
+voxpad-core.workspace = true
+bevy.workspace = true
+bevy_egui.workspace = true
+bevy_panorbit_camera.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

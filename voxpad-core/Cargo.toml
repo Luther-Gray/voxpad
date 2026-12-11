@@ -1,0 +1,15 @@
+[package]
+name = "voxpad-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Renderer-free voxpad logic: grids, tools, meshing data, pack and project formats"
+
+[dependencies]
+glam.workspace = true
+ndshape.workspace = true
+block-mesh.workspace = true
+zstd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ron.workspace = true

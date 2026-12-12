@@ -6,14 +6,17 @@ use crate::camera::{camera_pose, FrameRequest};
 use crate::gizmo::GizmoState;
 use crate::ops;
 use crate::render::RenderState;
-use crate::state::{Editor, MaskMode, MoveDrag, SelectDrag, Tool, UiGate};
+use crate::state::{BisectPreview, Editor, MaskMode, MoveDrag, SelectDrag, Tool, UiGate};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_panorbit_camera::PanOrbitCamera;
 use glam::IVec3;
 use std::f32::consts::FRAC_PI_2;
 use voxpad_core::picking::{pick_with, Hit};
-use voxpad_core::sculpt::{brush_cells, sculpt_changes, SculptMode};
+use voxpad_core::sculpt::{
+    bisect_cap_cells, bisect_removals, brush_cells, clay_strips_changes, crease_changes,
+    flatten_changes, grab_capture, grab_changes, smooth_changes, BisectPlane, SculptMode,
+};
 use voxpad_core::select::{
     connected_face_region, extrude_changes, move_changes, nudge_delta, AabbSel, SelectOp,
     Selection, SELECTION_CELL_LIMIT,
@@ -189,13 +192,14 @@ pub fn undo_once(editor: &mut Editor) {
     if editor.stroke_active {
         end_stroke(editor);
     }
-    if let Some(layer) = editor.history.top_undo_layer() {
-        if layer >= editor.layers.layers.len() {
-            editor
-                .status
-                .error("Undo rejected: the stroke belongs to a layer that no longer exists.");
-            return;
-        }
+    if editor
+        .history
+        .top_undo_has_missing_layer(editor.layers.layers.len())
+    {
+        editor
+            .status
+            .error("Undo rejected: the stroke belongs to a layer that no longer exists.");
+        return;
     }
     if editor.history.undo(&mut editor.layers) {
         editor.status.info("Undo");
@@ -205,13 +209,14 @@ pub fn undo_once(editor: &mut Editor) {
 }
 
 pub fn redo_once(editor: &mut Editor) {
-    if let Some(layer) = editor.history.top_redo_layer() {
-        if layer >= editor.layers.layers.len() {
-            editor
-                .status
-                .error("Redo rejected: the stroke belongs to a layer that no longer exists.");
-            return;
-        }
+    if editor
+        .history
+        .top_redo_has_missing_layer(editor.layers.layers.len())
+    {
+        editor
+            .status
+            .error("Redo rejected: the stroke belongs to a layer that no longer exists.");
+        return;
     }
     if editor.history.redo(&mut editor.layers) {
         editor.status.info("Redo");
@@ -325,30 +330,298 @@ fn sample_eyedropper(editor: &mut Editor, hit: Hit) {
     }
 }
 
-fn apply_sculpt(editor: &mut Editor, hit: Hit) {
+#[allow(clippy::too_many_arguments)]
+fn apply_sculpt(
+    editor: &mut Editor,
+    hit: Option<Hit>,
+    cursor: Vec2,
+    camera: &Camera,
+    camera_transform: &GlobalTransform,
+    first: bool,
+) {
+    if editor.sculpt_mode == SculptMode::Bisect {
+        return;
+    }
+    if editor.sculpt_mode == SculptMode::Grab {
+        if first {
+            let Some(hit) = hit else {
+                return;
+            };
+            editor.sculpt_previous = None;
+            let direction = camera
+                .viewport_to_world(camera_transform, cursor)
+                .map(|ray| *ray.direction)
+                .unwrap_or(Vec3::NEG_Z);
+            // The press ray passes through the surface point, so the initial
+            // grab delta is exactly zero (no first-frame jump).
+            editor.grab_anchor = surface_point(&hit);
+            editor.grab_normal = direction;
+            let params = editor.sculpt_params;
+            let grab = {
+                let grid = editor.layers.active_grid();
+                grab_capture(grid, hit.cell, params, &editor.mask)
+            };
+            editor.sculpt_grab = Some(grab);
+        } else if let Some(mut state) = editor.sculpt_grab.take() {
+            if let Ok(ray) = camera.viewport_to_world(camera_transform, cursor) {
+                let direction = *ray.direction;
+                let denom = direction.dot(editor.grab_normal);
+                if denom.abs() > 1e-5 {
+                    let t = (editor.grab_anchor - ray.origin).dot(editor.grab_normal) / denom;
+                    if t > 0.0 {
+                        let world = ray.origin + direction * t;
+                        let delta = world - editor.grab_anchor;
+                        let changes = {
+                            let grid = editor.layers.active_grid();
+                            grab_changes(grid, &mut state, delta)
+                        };
+                        write_changes(editor, changes, false);
+                    }
+                }
+            }
+            editor.sculpt_grab = Some(state);
+        }
+        return;
+    }
+
+    let Some(hit) = hit else {
+        return;
+    };
     let normal = if hit.normal == IVec3::ZERO {
         IVec3::Y
     } else {
         hit.normal
     };
-    let anchor = *editor.sculpt_anchor.get_or_insert(hit.cell);
-    let (center, drag) = match editor.sculpt_mode {
-        SculptMode::BuildUp => (hit.cell + normal, IVec3::ZERO),
-        SculptMode::Move => (anchor, hit.cell - anchor),
-        _ => (hit.cell, IVec3::ZERO),
-    };
+    let center = hit.cell;
+    let material = editor.material_slot;
+    let params = editor.sculpt_params;
+    if first {
+        editor.sculpt_previous = None;
+    }
+    let previous = editor.sculpt_previous;
     let changes = {
         let grid = editor.layers.active_grid();
-        sculpt_changes(
-            editor.sculpt_mode,
-            grid,
-            center,
-            editor.material_slot,
-            drag,
-            editor.sculpt_params,
-        )
+        match editor.sculpt_mode {
+            SculptMode::ClayStrips => {
+                clay_strips_changes(grid, center, normal, previous, material, params)
+            }
+            SculptMode::Smooth => smooth_changes(grid, center, params),
+            SculptMode::Crease => crease_changes(grid, center, normal, params),
+            SculptMode::Flatten => flatten_changes(grid, center, normal, material, params),
+            SculptMode::Bisect | SculptMode::Grab => Vec::new(),
+        }
     };
+    editor.sculpt_previous = Some(center);
     write_changes(editor, changes, true);
+}
+
+fn is_bisect(editor: &Editor) -> bool {
+    editor.tool == Tool::Sculpt && editor.sculpt_mode == SculptMode::Bisect
+}
+
+fn unlock_bisect(editor: &mut Editor) {
+    editor.cancel_bisect();
+}
+
+fn surface_point(hit: &Hit) -> Vec3 {
+    let normal = if hit.normal == IVec3::ZERO {
+        Vec3::ZERO
+    } else {
+        hit.normal.as_vec3() * 0.5
+    };
+    hit.cell.as_vec3() + Vec3::splat(0.5) + normal
+}
+
+fn ray_on_plane(
+    camera: &Camera,
+    camera_transform: &GlobalTransform,
+    screen: Vec2,
+    point: Vec3,
+    normal: Vec3,
+) -> Option<Vec3> {
+    let ray = camera.viewport_to_world(camera_transform, screen).ok()?;
+    let direction = *ray.direction;
+    let denom = direction.dot(normal);
+    if denom.abs() < 1e-5 {
+        return None;
+    }
+    let t = (point - ray.origin).dot(normal) / denom;
+    (t > 0.0).then(|| ray.origin + direction * t)
+}
+
+/// Recompute the cut line/plane from the locked pivot (or the hovered point).
+fn update_bisect_preview(
+    editor: &mut Editor,
+    cursor: Vec2,
+    hit: Option<Hit>,
+    camera: &Camera,
+    camera_transform: &GlobalTransform,
+    window_size: Vec2,
+) {
+    let (pivot_screen, pivot_world) = if let Some(pivot) = editor.bisect.pivot {
+        let screen = editor.bisect.pivot_screen;
+        if (cursor - screen).length_squared() > 1.0 {
+            editor.bisect.angle = (cursor.y - screen.y).atan2(cursor.x - screen.x);
+        }
+        (screen, pivot)
+    } else {
+        let Some(hit) = hit else {
+            editor.bisect.preview = None;
+            return;
+        };
+        editor.bisect.pivot_screen = cursor;
+        (cursor, surface_point(&hit))
+    };
+
+    let step = window_size.min_element().max(64.0) * 0.25;
+    let (sin, cos) = editor.bisect.angle.sin_cos();
+    let p1_screen = pivot_screen + Vec2::new(cos, sin) * step;
+    let side = if editor.bisect.discard_right { -1.0 } else { 1.0 };
+    let discard_screen = pivot_screen + Vec2::new(-sin, cos) * step * side;
+
+    let camera_pos = camera_transform.translation();
+    let view_normal = (pivot_world - camera_pos)
+        .try_normalize()
+        .unwrap_or(Vec3::Z);
+    let Some(p1) = ray_on_plane(camera, camera_transform, p1_screen, pivot_world, view_normal)
+    else {
+        editor.bisect.preview = None;
+        return;
+    };
+    let Some(discard_point) = ray_on_plane(
+        camera,
+        camera_transform,
+        discard_screen,
+        pivot_world,
+        view_normal,
+    ) else {
+        editor.bisect.preview = None;
+        return;
+    };
+
+    let mut normal = (p1 - pivot_world).cross(camera_pos - pivot_world);
+    if normal.length_squared() < 1e-8 {
+        editor.bisect.preview = None;
+        return;
+    }
+    normal = normal.normalize();
+    // Positive distance is the keep side: flip so the discard preview is negative.
+    if normal.dot(discard_point - pivot_world) > 0.0 {
+        normal = -normal;
+    }
+    let u = (p1 - pivot_world).try_normalize().unwrap_or(Vec3::X);
+    let mut v = normal.cross(u);
+    if v.length_squared() < 1e-8 {
+        editor.bisect.preview = None;
+        return;
+    }
+    v = v.normalize();
+    if v.dot(discard_point - pivot_world) < 0.0 {
+        v = -v;
+    }
+
+    let dims = editor.layers.dims();
+    let half_span = Vec3::new(dims[0] as f32, dims[1] as f32, dims[2] as f32)
+        .length()
+        .max(16.0);
+    editor.bisect.preview = Some(BisectPreview {
+        plane: BisectPlane {
+            normal,
+            point: pivot_world,
+        },
+        pivot: pivot_world,
+        line: (pivot_world - u * half_span, pivot_world + u * half_span),
+        u,
+        v,
+        half_span,
+        extent: half_span,
+    });
+}
+
+fn bisect_click(
+    editor: &mut Editor,
+    cursor: Vec2,
+    hit: Option<Hit>,
+    camera: &Camera,
+    camera_transform: &GlobalTransform,
+    window_size: Vec2,
+) {
+    if editor.bisect.pivot.is_none() {
+        let Some(hit) = hit else {
+            editor
+                .status
+                .info("Bisect: aim at a voxel to lock the pivot.");
+            return;
+        };
+        update_bisect_preview(editor, cursor, Some(hit), camera, camera_transform, window_size);
+        let Some(preview) = editor.bisect.preview.as_ref() else {
+            return;
+        };
+        editor.bisect.pivot = Some(preview.pivot);
+        editor.bisect.pivot_screen = cursor;
+        editor
+            .status
+            .info("Bisect: pivot locked — aim the line, click again to cut (RMB/Esc cancels).");
+    } else {
+        update_bisect_preview(editor, cursor, hit, camera, camera_transform, window_size);
+        let Some(preview) = editor.bisect.preview.clone() else {
+            return;
+        };
+        execute_bisect(editor, preview.plane);
+        unlock_bisect(editor);
+    }
+}
+
+fn execute_bisect(editor: &mut Editor, plane: BisectPlane) {
+    let active = editor.active_layer();
+    let material = editor.material_slot;
+    let mut per_layer: Vec<(usize, Vec<(IVec3, u8)>)> = Vec::new();
+    let mut removed: Vec<IVec3> = Vec::new();
+    for (index, layer) in editor.layers.layers.iter().enumerate() {
+        if !layer.visible {
+            continue;
+        }
+        let changes = bisect_removals(&layer.grid, &plane, &editor.mask);
+        if changes.is_empty() {
+            continue;
+        }
+        removed.extend(changes.iter().map(|(cell, _)| *cell));
+        per_layer.push((index, changes));
+    }
+    if removed.is_empty() {
+        editor
+            .status
+            .info("Bisect: cut missed — nothing on the discard side.");
+        return;
+    }
+    let mut caps = if editor.bisect.cap && material != 0 {
+        let composite = editor.layers.composite();
+        bisect_cap_cells(&composite, &removed, &plane, &editor.mask)
+    } else {
+        Vec::new()
+    };
+    // Never overwrite a hidden active-layer voxel that the composite ignores.
+    if !caps.is_empty() {
+        let active_grid = &editor.layers.layers[active].grid;
+        caps.retain(|&cell| active_grid.get(cell) == 0);
+    }
+    let cap_count = caps.len();
+    let layer_count = per_layer.len();
+    begin_stroke(editor);
+    for (index, changes) in per_layer {
+        for (cell, slot) in changes {
+            editor.history.record_on(&mut editor.layers, index, cell, slot);
+        }
+    }
+    for cell in caps {
+        editor.history.record_on(&mut editor.layers, active, cell, material);
+    }
+    end_stroke(editor);
+    editor.status.info(format!(
+        "Bisected {} cells across {} layer(s), {cap_count} cap cell(s).",
+        removed.len(),
+        layer_count
+    ));
 }
 
 fn brush_stroke_at(editor: &mut Editor, hit: Hit, tool: Tool, shift_line: bool) {
@@ -378,21 +651,18 @@ fn brush_stroke_at(editor: &mut Editor, hit: Hit, tool: Tool, shift_line: bool) 
                 }
             }
         }
-        Tool::Paint => {
-            if hit.hit_voxel {
-                let cells = {
-                    let grid = editor.layers.active_grid();
-                    brush_cells_for(editor.brush_radius, hit.cell)
-                        .into_iter()
-                        .filter(|&cell| grid.get(cell) != 0)
-                        .collect::<Vec<_>>()
-                };
-                for cell in cells {
-                    write_cell_mirrored(editor, cell, editor.material_slot);
-                }
+        Tool::Paint if hit.hit_voxel => {
+            let cells = {
+                let grid = editor.layers.active_grid();
+                brush_cells_for(editor.brush_radius, hit.cell)
+                    .into_iter()
+                    .filter(|&cell| grid.get(cell) != 0)
+                    .collect::<Vec<_>>()
+            };
+            for cell in cells {
+                write_cell_mirrored(editor, cell, editor.material_slot);
             }
         }
-        Tool::Sculpt => apply_sculpt(editor, hit),
         _ => {}
     }
 }
@@ -416,10 +686,10 @@ pub fn tool_input_system(
     let alt = pressed(&keys, KeyCode::AltLeft) || pressed(&keys, KeyCode::AltRight);
     if alt && !editor.alt_sticky && editor.tool != Tool::Eyedropper {
         editor.previous_tool = editor.tool;
-        editor.tool = Tool::Eyedropper;
+        editor.set_tool(Tool::Eyedropper);
         editor.alt_sticky = true;
     } else if !alt && editor.alt_sticky {
-        editor.tool = editor.previous_tool;
+        editor.set_tool(editor.previous_tool);
         editor.alt_sticky = false;
     }
 
@@ -468,7 +738,7 @@ pub fn tool_input_system(
                     Tool::Extrude => KeyCode::KeyX,
                 };
                 if keys.just_pressed(key) {
-                    editor.tool = tool;
+                    editor.set_tool(tool);
                     editor.expanded_tool = Some(tool);
                 }
             }
@@ -487,16 +757,24 @@ pub fn tool_input_system(
                 frame.pending = true;
             }
             let sculpt_modes = [
-                (KeyCode::Digit1, SculptMode::BuildUp),
-                (KeyCode::Digit2, SculptMode::Cut),
+                (KeyCode::Digit1, SculptMode::ClayStrips),
+                (KeyCode::Digit2, SculptMode::Bisect),
                 (KeyCode::Digit3, SculptMode::Smooth),
                 (KeyCode::Digit4, SculptMode::Crease),
-                (KeyCode::Digit5, SculptMode::Move),
+                (KeyCode::Digit5, SculptMode::Grab),
+                (KeyCode::Digit6, SculptMode::Flatten),
             ];
             for (key, mode) in sculpt_modes {
                 if keys.just_pressed(key) {
                     editor.sculpt_mode = mode;
+                    if mode != SculptMode::Bisect {
+                        unlock_bisect(editor);
+                    }
                 }
+            }
+            if keys.just_pressed(KeyCode::Escape) && is_bisect(editor) {
+                unlock_bisect(editor);
+                editor.status.info("Bisect cancelled");
             }
         }
     }
@@ -577,9 +855,49 @@ pub fn tool_input_system(
             editor.extrude_start_cursor = Vec2::ZERO;
             editor.mask_anchor = None;
             editor.mask_preview = None;
-            editor.sculpt_anchor = None;
+            editor.sculpt_previous = None;
+            editor.sculpt_grab = None;
             editor.suppress_press = false;
         }
+        return;
+    }
+
+    let window_size = Vec2::new(window.width(), window.height());
+    let right_pressed = mouse.just_pressed(MouseButton::Right);
+    let right_released = mouse.just_released(MouseButton::Right);
+    if is_bisect(editor) {
+        if editor.bisect.pivot.is_some() {
+            update_bisect_preview(editor, cursor, hit, camera, camera_transform, window_size);
+        } else if let Some(hit) = hit {
+            update_bisect_preview(editor, cursor, Some(hit), camera, camera_transform, window_size);
+        } else {
+            editor.bisect.preview = None;
+        }
+        if right_pressed {
+            editor.bisect.rmb_press = Some((cursor, false));
+        }
+        if let Some((press, moved)) = editor.bisect.rmb_press.as_mut() {
+            if (cursor - *press).length() > 3.0 {
+                *moved = true;
+            }
+        }
+        if right_released {
+            let was_click = editor
+                .bisect
+                .rmb_press
+                .take()
+                .is_some_and(|(_, moved)| !moved);
+            if was_click && editor.bisect.pivot.is_some() {
+                unlock_bisect(editor);
+                editor.status.info("Bisect pivot unlocked");
+            }
+        }
+    } else if editor.bisect.preview.is_some() {
+        editor.bisect.preview = None;
+    }
+
+    if just_pressed && !editor.suppress_press && is_bisect(editor) {
+        bisect_click(editor, cursor, hit, camera, camera_transform, window_size);
         return;
     }
 
@@ -639,12 +957,13 @@ pub fn tool_input_system(
                 editor.suppress_press = true;
             }
             Tool::Eyedropper => sample_eyedropper(editor, hit),
-            Tool::Brush | Tool::Eraser | Tool::Paint | Tool::Sculpt => {
+            Tool::Brush | Tool::Eraser | Tool::Paint => {
                 begin_stroke(editor);
-                if editor.tool == Tool::Sculpt {
-                    editor.sculpt_anchor = Some(hit.cell);
-                }
                 brush_stroke_at(editor, hit, editor.tool, shift);
+            }
+            Tool::Sculpt => {
+                begin_stroke(editor);
+                apply_sculpt(editor, Some(hit), cursor, camera, camera_transform, true);
             }
             Tool::Line => {
                 let target = target_from_hit(hit);
@@ -791,10 +1110,15 @@ pub fn tool_input_system(
                     extrude_drag_distance(editor, cursor, hit_cell, start, normal);
             }
         }
-        if let Some(hit) = hit {
+        if editor.tool == Tool::Sculpt && editor.sculpt_mode == SculptMode::Grab {
+            apply_sculpt(editor, hit, cursor, camera, camera_transform, false);
+        } else if let Some(hit) = hit {
             match editor.tool {
-                Tool::Brush | Tool::Eraser | Tool::Paint | Tool::Sculpt => {
+                Tool::Brush | Tool::Eraser | Tool::Paint => {
                     brush_stroke_at(editor, hit, editor.tool, false);
+                }
+                Tool::Sculpt => {
+                    apply_sculpt(editor, Some(hit), cursor, camera, camera_transform, false);
                 }
                 Tool::Select => {
                     let anchor = editor
@@ -845,9 +1169,14 @@ pub fn tool_input_system(
 
     if released {
         match editor.tool {
-            Tool::Brush | Tool::Eraser | Tool::Paint | Tool::Sculpt => {
+            Tool::Brush | Tool::Eraser | Tool::Paint => {
                 end_stroke(editor);
-                editor.sculpt_anchor = None;
+            }
+            Tool::Sculpt => {
+                end_stroke(editor);
+                editor.sculpt_previous = None;
+                editor.sculpt_grab = None;
+                editor.bisect.rmb_press = None;
             }
             Tool::Shape => {
                 if let (Some((anchor, axis)), Some(hit)) = (editor.shape_anchor.take(), hit) {

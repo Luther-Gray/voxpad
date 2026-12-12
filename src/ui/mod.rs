@@ -167,23 +167,43 @@ fn tool_options(ui: &mut egui::Ui, editor: &mut Editor, tool: Tool) {
             ui.horizontal_wrapped(|ui| {
                 for mode in SculptMode::ALL {
                     ui.selectable_value(&mut editor.sculpt_mode, mode, mode.label())
-                        .on_hover_text(match mode {
-                            SculptMode::BuildUp => "Add a material sphere offset along the hit face normal.",
-                            SculptMode::Cut => "Remove a sphere at the hit surface.",
-                            SculptMode::Smooth => "Erode thin protrusions and fill deep concavities.",
-                            SculptMode::Crease => "Carve dense bulk while preserving thin features.",
-                            SculptMode::Move => "Grab-translate solids inside the brush sphere.",
-                        });
+                        .on_hover_text(mode.description());
                 }
             });
-            ui.add(egui::Slider::new(&mut editor.sculpt_params.radius, 1..=16).text("radius"))
+            if editor.sculpt_mode != SculptMode::Bisect {
+                editor.cancel_bisect();
+            }
+            ui.add(egui::Slider::new(&mut editor.sculpt_params.radius, 1..=32).text("radius"))
                 .on_hover_text("Sculpt brush radius in voxels (discrete integer sphere).");
-            ui.add(egui::Slider::new(&mut editor.sculpt_params.smooth_erode, 0..=26).text("smooth erode ≤"))
-                .on_hover_text("Smooth removes solid cells with at most this many solid 26-neighbours.");
-            ui.add(egui::Slider::new(&mut editor.sculpt_params.smooth_fill, 0..=26).text("smooth fill ≥"))
-                .on_hover_text("Smooth fills empty cells with at least this many solid neighbours, using the modal neighbour material.");
-            ui.add(egui::Slider::new(&mut editor.sculpt_params.crease_cut, 0..=26).text("crease cut ≥"))
-                .on_hover_text("Crease removes solid cells with at least this many solid 26-neighbours.");
+            ui.add(
+                egui::Slider::new(&mut editor.sculpt_params.strength, 0.0..=1.0)
+                    .text("strength"),
+            )
+            .on_hover_text(
+                "Scales clay height, smoothing thresholds, crease depth, grab displacement and flatten.",
+            );
+            if editor.sculpt_mode == SculptMode::Bisect {
+                ui.horizontal(|ui| {
+                    ui.label("Discard:");
+                    ui.selectable_value(&mut editor.bisect.discard_right, false, "Left")
+                        .on_hover_text("Remove the left side of the screen line.");
+                    ui.selectable_value(&mut editor.bisect.discard_right, true, "Right")
+                        .on_hover_text("Remove the right side of the screen line.");
+                });
+                ui.checkbox(&mut editor.bisect.cap, "Cap cut")
+                    .on_hover_text("Seal the keep-side wound with one voxel of the active material.");
+                info(
+                    ui,
+                    "Click to lock the pivot, move to aim, click again to cut.",
+                    "The screen line is extruded along the view direction. RMB or Esc unlocks the pivot.",
+                );
+            } else {
+                info(
+                    ui,
+                    "Drag to sculpt. Masks gate every write.",
+                    "One history entry per stroke; 1..6 switch modes.",
+                );
+            }
         }
         Tool::Select => {
             if let Some((cells, x, y, z)) = selection_size(editor) {
@@ -867,7 +887,7 @@ pub fn ui_system(
                             .on_hover_text(tool.description())
                             .clicked()
                         {
-                            editor.tool = tool;
+                            editor.set_tool(tool);
                             editor.expanded_tool = Some(tool);
                         }
                     });

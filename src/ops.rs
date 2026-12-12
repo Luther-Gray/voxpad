@@ -34,6 +34,9 @@ pub fn new_project(editor: &mut Editor, render: &mut RenderState, frame: &mut Fr
     editor.extrude_distance = 0;
     editor.extrude_screen_step = Vec2::ZERO;
     editor.extrude_start_cursor = Vec2::ZERO;
+    editor.sculpt_previous = None;
+    editor.sculpt_grab = None;
+    editor.bisect = crate::state::BisectState::default();
     editor.status.info(format!("New {}³ project", editor.new_dims));
     render.rebuild_all = true;
     frame.pending = true;

@@ -8,7 +8,7 @@ use voxpad_core::history::History;
 use voxpad_core::light::{Light, LIGHT_MAX};
 use voxpad_core::mirror::Mirror;
 use voxpad_core::palette::{load_palette, demo_palette, Palette};
-use voxpad_core::sculpt::{SculptMode, SculptParams};
+use voxpad_core::sculpt::{BisectPlane, GrabState, SculptMode, SculptParams};
 use voxpad_core::select::{AabbSel, Mask, SelectOp, Selection};
 use voxpad_core::shapes::ShapeKind;
 use voxpad_core::picking::Hit;
@@ -84,7 +84,7 @@ impl Tool {
             Tool::Eyedropper => "Pick the material under the cursor. Hold Alt to borrow the eyedropper, release to return.",
             Tool::Line => "Click a start cell, then click again to draw a 3D line of the active material.",
             Tool::Shape => "Drag out a cube, sphere, rectangle or ellipse. Shift locks the aspect ratio.",
-            Tool::Sculpt => "Build, cut, smooth, crease or grab voxels with an integer brush radius.",
+            Tool::Sculpt => "Clay strips, bisect, smooth, crease, grab or flatten with a sized brush.",
             Tool::Select => "Drag an AABB on a face; double-click floods the connected region. Ctrl+D deselects.",
             Tool::Mask => "Paint an allow-list for edits. Empty mask means no restriction. Double-click floods a mask region.",
             Tool::Move => "Drag the selected AABB to translate its solid voxels. Arrow keys nudge on the face plane.",
@@ -149,6 +149,45 @@ pub struct SelectDrag {
     pub preview: Option<AabbSel>,
 }
 
+/// World-space bisect preview shared by the input, overlay and quad mesh.
+#[derive(Clone, Debug)]
+pub struct BisectPreview {
+    pub plane: BisectPlane,
+    pub pivot: Vec3,
+    pub line: (Vec3, Vec3),
+    pub u: Vec3,
+    pub v: Vec3,
+    pub half_span: f32,
+    pub extent: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct BisectState {
+    /// Locked pivot world point; `None` means the line follows the cursor.
+    pub pivot: Option<Vec3>,
+    pub pivot_screen: Vec2,
+    pub angle: f32,
+    pub discard_right: bool,
+    pub cap: bool,
+    pub preview: Option<BisectPreview>,
+    /// Right-mouse press position and whether it has moved (click unlocks).
+    pub rmb_press: Option<(Vec2, bool)>,
+}
+
+impl Default for BisectState {
+    fn default() -> Self {
+        Self {
+            pivot: None,
+            pivot_screen: Vec2::ZERO,
+            angle: 0.0,
+            discard_right: false,
+            cap: true,
+            preview: None,
+            rmb_press: None,
+        }
+    }
+}
+
 /// An in-progress Move drag. `original` is the selection at press time; the
 /// preview only rebuilds when the cell delta actually changes.
 #[derive(Clone, Debug)]
@@ -187,6 +226,13 @@ pub struct Editor {
     pub shape_kind: ShapeKind,
     pub sculpt_mode: SculptMode,
     pub sculpt_params: SculptParams,
+    /// Previous clay stamp centre (stroke direction) for the current gesture.
+    pub sculpt_previous: Option<IVec3>,
+    /// Frozen grab capture for the current gesture.
+    pub sculpt_grab: Option<GrabState>,
+    pub grab_anchor: Vec3,
+    pub grab_normal: Vec3,
+    pub bisect: BisectState,
     pub selection: Option<Selection>,
     /// Bumped on every selection replacement; the ants outline caches on it.
     pub selection_revision: u64,
@@ -214,7 +260,6 @@ pub struct Editor {
     /// Screen-space displacement of one voxel along the captured face normal.
     pub extrude_screen_step: Vec2,
     pub extrude_start_cursor: Vec2,
-    pub sculpt_anchor: Option<IVec3>,
     pub stroke_active: bool,
     pub suppress_press: bool,
     pub last_click_time: f64,
@@ -251,8 +296,13 @@ impl Editor {
             light_notice: None,
             expanded_tool: Some(Tool::Brush),
             shape_kind: ShapeKind::Cube,
-            sculpt_mode: SculptMode::BuildUp,
+            sculpt_mode: SculptMode::ClayStrips,
             sculpt_params: SculptParams::default(),
+            sculpt_previous: None,
+            sculpt_grab: None,
+            grab_anchor: Vec3::ZERO,
+            grab_normal: Vec3::Y,
+            bisect: BisectState::default(),
             selection: None,
             selection_revision: 0,
             mask: Mask::default(),
@@ -279,7 +329,6 @@ impl Editor {
             extrude_distance: 0,
             extrude_screen_step: Vec2::ZERO,
             extrude_start_cursor: Vec2::ZERO,
-            sculpt_anchor: None,
             stroke_active: false,
             suppress_press: false,
             last_click_time: -10.0,
@@ -334,6 +383,23 @@ impl Editor {
         self.set_selection(None);
         self.select_drag = None;
         self.move_anchor = None;
+    }
+
+    /// Unlock/clear the bisect pivot and preview (tool switches, Esc, RMB).
+    pub fn cancel_bisect(&mut self) {
+        self.bisect.pivot = None;
+        self.bisect.preview = None;
+        self.bisect.rmb_press = None;
+    }
+
+    /// Switch tools; leaving Sculpt cancels any locked bisect pivot.
+    pub fn set_tool(&mut self, tool: Tool) {
+        self.tool = tool;
+        if tool != Tool::Sculpt {
+            self.cancel_bisect();
+            self.sculpt_grab = None;
+            self.sculpt_previous = None;
+        }
     }
 
     pub fn next_light_id(&self) -> Option<u8> {

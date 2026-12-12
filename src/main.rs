@@ -54,6 +54,7 @@ fn main() {
         .init_resource::<file_dialog::PaletteDialog>()
         .init_gizmo_group::<overlay::OverlayGizmos>()
         .init_gizmo_group::<overlay::SelectionGizmos>()
+        .init_gizmo_group::<overlay::BisectGizmos>()
         .add_systems(
             Startup,
             (
@@ -64,6 +65,7 @@ fn main() {
                 miniview::setup_mini_view,
                 overlay::configure_overlay_gizmos,
                 overlay::setup_player_scale,
+                overlay::setup_bisect_quad,
                 lights::setup_light_markers,
             )
                 .chain(),
@@ -93,6 +95,10 @@ fn main() {
                 overlay::draw_editor_overlays,
             )
                 .chain(),
+        )
+        .add_systems(
+            Update,
+            overlay::sync_bisect_quad.after(tools::tool_input_system),
         )
         .add_systems(bevy_egui::EguiPrimaryContextPass, ui::ui_system)
         .run();

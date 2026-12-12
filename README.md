@@ -8,7 +8,7 @@ Tools:
   line tool
   extrude
   eye drop
-  sculpt tool (Smooth, Crease, Cut, Build Up, Move)
+  sculpt tool (Clay Strips, Bisect, Smooth, Crease, Grab, Flatten)
   paint tool
   select tool with fuzzy selection.
   mask tool with fuzzy selection

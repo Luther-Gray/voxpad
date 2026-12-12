@@ -9,9 +9,10 @@ use voxpad_core::light::{Light, LIGHT_MAX};
 use voxpad_core::mirror::Mirror;
 use voxpad_core::palette::{load_palette, demo_palette, Palette};
 use voxpad_core::sculpt::{SculptMode, SculptParams};
-use voxpad_core::select::{AabbSel, Mask};
+use voxpad_core::select::{AabbSel, Mask, SelectOp, Selection};
 use voxpad_core::shapes::ShapeKind;
 use voxpad_core::picking::Hit;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -136,6 +137,27 @@ pub struct LightAxisDrag {
     pub param: f32,
 }
 
+/// An in-progress box-select drag. `base` is the selection before the drag so
+/// Add/Subtract previews stay stable while the box grows.
+#[derive(Clone, Debug)]
+pub struct SelectDrag {
+    pub anchor: IVec3,
+    pub axis: usize,
+    pub base: Selection,
+    pub op: SelectOp,
+    /// Last box applied, to avoid rebuilding the set when the hit cell is stable.
+    pub preview: Option<AabbSel>,
+}
+
+/// An in-progress Move drag. `original` is the selection at press time; the
+/// preview only rebuilds when the cell delta actually changes.
+#[derive(Clone, Debug)]
+pub struct MoveDrag {
+    pub start: IVec3,
+    pub original: Selection,
+    pub preview_delta: IVec3,
+}
+
 #[derive(Resource)]
 pub struct Editor {
     pub palette: Palette,
@@ -147,6 +169,8 @@ pub struct Editor {
     pub material_slot: u8,
     pub mirror: Mirror,
     pub lighting: bool,
+    /// Show the fixed 16 × 32 × 8 player stand-in beside the volume.
+    pub show_player_scale: bool,
     pub brush_radius: u32,
     pub mask_radius: u32,
     pub mask_mode: MaskMode,
@@ -163,7 +187,9 @@ pub struct Editor {
     pub shape_kind: ShapeKind,
     pub sculpt_mode: SculptMode,
     pub sculpt_params: SculptParams,
-    pub selection: Option<AabbSel>,
+    pub selection: Option<Selection>,
+    /// Bumped on every selection replacement; the ants outline caches on it.
+    pub selection_revision: u64,
     pub mask: Mask,
     pub project_name: String,
     pub project_path: String,
@@ -180,8 +206,8 @@ pub struct Editor {
     pub last_place_cell: Option<IVec3>,
     pub line_anchor: Option<IVec3>,
     pub shape_anchor: Option<(IVec3, usize)>,
-    pub select_anchor: Option<(IVec3, usize)>,
-    pub move_anchor: Option<(IVec3, AabbSel)>,
+    pub select_drag: Option<SelectDrag>,
+    pub move_anchor: Option<MoveDrag>,
     pub extrude_anchor: Option<(IVec3, IVec3)>,
     pub extrude_region: Vec<IVec3>,
     pub extrude_distance: i32,
@@ -210,6 +236,7 @@ impl Editor {
             material_slot,
             mirror: Mirror::default(),
             lighting: false,
+            show_player_scale: true,
             brush_radius: 1,
             mask_radius: 3,
             mask_mode: MaskMode::Box,
@@ -227,6 +254,7 @@ impl Editor {
             sculpt_mode: SculptMode::BuildUp,
             sculpt_params: SculptParams::default(),
             selection: None,
+            selection_revision: 0,
             mask: Mask::default(),
             project_name: "Untitled".to_owned(),
             project_path: "stamp.voxpad".to_owned(),
@@ -244,7 +272,7 @@ impl Editor {
             last_place_cell: None,
             line_anchor: None,
             shape_anchor: None,
-            select_anchor: None,
+            select_drag: None,
             move_anchor: None,
             extrude_anchor: None,
             extrude_region: Vec::new(),
@@ -296,6 +324,18 @@ impl Editor {
         self.dragging_light.is_some() || self.light_axis_drag.is_some()
     }
 
+    /// Replace the selection and notify the outline cache.
+    pub fn set_selection(&mut self, selection: Option<Selection>) {
+        self.selection = selection;
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.set_selection(None);
+        self.select_drag = None;
+        self.move_anchor = None;
+    }
+
     pub fn next_light_id(&self) -> Option<u8> {
         if self.lights.len() >= LIGHT_MAX {
             return None;
@@ -315,20 +355,146 @@ impl Editor {
     }
 }
 
-pub fn setup_editor(mut commands: Commands) {
-    let path = "palette.json";
-    let (palette, source) = match load_palette(std::path::Path::new(path)) {
-        Ok(palette) => (
-            palette,
-            format!("Loaded {path} ({} materials)", path),
-        ),
-        Err(_) => (
-            demo_palette(),
-            "No palette.json found — using the built-in demo palette".to_owned(),
-        ),
+/// `--palette PATH`, `--palette=PATH` or `-p PATH`.
+fn palette_arg_from<I: IntoIterator<Item = String>>(args: I) -> Option<PathBuf> {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "--palette" || arg == "-p" {
+            return args.next().map(PathBuf::from);
+        }
+        if let Some(value) = arg.strip_prefix("--palette=") {
+            if !value.is_empty() {
+                return Some(PathBuf::from(value));
+            }
+        }
+    }
+    None
+}
+
+fn config_dir() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("XDG_CONFIG_HOME") {
+        if !path.is_empty() {
+            return Some(PathBuf::from(path));
+        }
+    }
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+}
+
+/// Default palette search order for non-explicit launches: working directory,
+/// next to the executable, then `$XDG_CONFIG_HOME/voxpad`. Both the app's own
+/// name and the game export's name are accepted.
+fn palette_search_paths(
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+    config: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push_dir = |base: &Path| {
+        for name in ["palette.json", "voxpad_palette.json"] {
+            let path = base.join(name);
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
     };
-    let mut editor = Editor::new(palette, source);
-    editor.status.info(editor.palette_source.clone());
+    if let Some(dir) = cwd {
+        push_dir(dir);
+    }
+    if let Some(dir) = exe_dir {
+        push_dir(dir);
+    }
+    if let Some(dir) = config {
+        push_dir(&dir.join("voxpad"));
+    }
+    out
+}
+
+pub fn setup_editor(mut commands: Commands) {
+    let explicit = std::env::var_os("VOXPAD_PALETTE")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| palette_arg_from(std::env::args().skip(1)));
+
+    let cwd = std::env::current_dir().ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let config = config_dir();
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(path) = &explicit {
+        candidates.push(path.clone());
+    }
+    for path in palette_search_paths(cwd.as_deref(), exe_dir.as_deref(), config.as_deref()) {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    }
+
+    let mut loaded: Option<(PathBuf, Palette)> = None;
+    let mut failure: Option<(PathBuf, voxpad_core::io_util::FormatError)> = None;
+    let mut missing_explicit: Option<PathBuf> = None;
+    for path in candidates {
+        if explicit.as_ref() == Some(&path) && !path.is_file() {
+            missing_explicit = Some(path);
+            break;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        match load_palette(&path) {
+            Ok(palette) => {
+                loaded = Some((path, palette));
+                break;
+            }
+            Err(error) => {
+                // The file exists and was meant to be used; surface its real
+                // error instead of silently pretending nothing was there.
+                failure = Some((path, error));
+                break;
+            }
+        }
+    }
+
+    let mut editor = if let Some((path, palette)) = loaded {
+        let source = format!(
+            "Loaded {} ({} materials)",
+            path.display(),
+            palette.materials().len()
+        );
+        let mut editor = Editor::new(palette, source);
+        editor.palette_path = path.display().to_string();
+        editor
+    } else {
+        let mut editor = Editor::new(
+            demo_palette(),
+            "Demo palette — no readable palette.json found".to_owned(),
+        );
+        if let Some(path) = missing_explicit {
+            editor.palette_path = path.display().to_string();
+            editor.status.error(format!(
+                "Palette {} does not exist; using the demo palette.",
+                path.display()
+            ));
+        } else if let Some((path, error)) = failure {
+            editor.palette_path = path.display().to_string();
+            editor.palette_source = format!(
+                "Demo palette — {} failed to load ({} problem(s))",
+                path.display(),
+                error.offenders.len()
+            );
+            editor.set_error(error);
+        } else {
+            editor.status.info(
+                "No palette.json found in the working directory, next to the executable, or in ~/.config/voxpad — using the demo palette. Use Choose… in the Palette field, or launch with --palette <path>.",
+            );
+        }
+        editor
+    };
+
+    if editor.error_detail.is_none() {
+        editor.status.info(editor.palette_source.clone());
+    }
     commands.insert_resource(editor);
 }
 
@@ -350,5 +516,53 @@ impl Default for UiGate {
             wants_keyboard: false,
             canvas_rect: egui::Rect::NOTHING,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn palette_argument_forms() {
+        assert_eq!(
+            palette_arg_from(args(&["voxpad", "--palette", "a.json"])),
+            Some(PathBuf::from("a.json"))
+        );
+        assert_eq!(
+            palette_arg_from(args(&["voxpad", "--palette=b.json"])),
+            Some(PathBuf::from("b.json"))
+        );
+        assert_eq!(
+            palette_arg_from(args(&["voxpad", "-p", "c.json"])),
+            Some(PathBuf::from("c.json"))
+        );
+        assert_eq!(palette_arg_from(args(&["voxpad"])), None);
+        assert_eq!(palette_arg_from(args(&["voxpad", "--palette="])), None);
+    }
+
+    #[test]
+    fn palette_search_order_and_dedup() {
+        let cwd = Path::new("/work");
+        let exe = Path::new("/opt/voxpad");
+        let config = Path::new("/home/u/.config");
+        let paths = palette_search_paths(Some(cwd), Some(exe), Some(config));
+        assert_eq!(paths[0], PathBuf::from("/work/palette.json"));
+        assert_eq!(paths[1], PathBuf::from("/work/voxpad_palette.json"));
+        assert_eq!(paths[2], PathBuf::from("/opt/voxpad/palette.json"));
+        assert_eq!(paths[4], PathBuf::from("/home/u/.config/voxpad/palette.json"));
+        assert_eq!(paths.len(), 6);
+
+        // The same directory twice produces no duplicate candidates.
+        let deduped = palette_search_paths(Some(cwd), Some(cwd), None);
+        assert_eq!(deduped.len(), 2);
+
+        // Missing locations are simply skipped.
+        let only_cwd = palette_search_paths(Some(cwd), None, None);
+        assert_eq!(only_cwd.len(), 2);
     }
 }

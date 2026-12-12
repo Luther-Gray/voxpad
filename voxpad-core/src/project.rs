@@ -11,8 +11,8 @@
 //! stack; a v1-compatible extension documented in ROADMAP_NOTES.md), `LIGH`
 //! (preview lights), and `CAMR` (camera pose). Unknown tags are skipped on read.
 
-use crate::chunk::{CHUNK_VOL};
-use crate::grid::{valid_dims, Layer, LayerStack, VoxelGrid};
+use crate::chunk::CHUNK_VOL;
+use crate::grid::{valid_dims, Layer, LayerStack, VoxelGrid, LAYER_MAX};
 use crate::io_util::{atomic_write, ByteReader, ByteWriter, FormatError};
 use crate::light::{Light, LIGHT_MAX};
 use crate::palette::Palette;
@@ -102,6 +102,12 @@ pub fn encode_project(project: &Project, palette: &Palette) -> Result<Vec<u8>, F
     }
     if project.layers.layers.is_empty() {
         errors.push("project has no layers");
+    }
+    if project.layers.layers.len() > LAYER_MAX {
+        errors.push(format!(
+            "project has {} layers; the saved cap is {LAYER_MAX}",
+            project.layers.layers.len()
+        ));
     }
     if project.layers.active >= project.layers.layers.len() {
         errors.push(format!(
@@ -723,6 +729,12 @@ fn decode_layers(
         errors.push("LAYR contains zero layers");
         return None;
     }
+    if count > LAYER_MAX {
+        errors.push(format!(
+            "LAYR declares {count} layers; the cap is {LAYER_MAX}"
+        ));
+        return None;
+    }
     if active >= count {
         errors.push(format!("LAYR active layer {active} is outside {count} layers"));
     }
@@ -1148,5 +1160,169 @@ mod tests {
             2,
             "top visible layer wins after toggling"
         );
+    }
+
+    // --- deterministic reader fuzzing ------------------------------------
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                0
+            } else {
+                (self.next() % bound as u64) as usize
+            }
+        }
+
+        fn byte(&mut self) -> u8 {
+            (self.next() >> 33) as u8
+        }
+    }
+
+    fn mutate(base: &[u8], rng: &mut Lcg) -> Vec<u8> {
+        let mut bytes = base.to_vec();
+        match rng.below(5) {
+            0 => {
+                let index = rng.below(bytes.len());
+                bytes[index] ^= 1 << rng.below(8);
+            }
+            1 => {
+                let index = rng.below(bytes.len());
+                bytes.truncate(index);
+            }
+            2 => {
+                let index = rng.below(bytes.len());
+                bytes.insert(index, rng.byte());
+            }
+            3 => {
+                let index = rng.below(bytes.len());
+                bytes[index] = rng.byte();
+            }
+            _ => {
+                bytes.push(rng.byte());
+                bytes.push(rng.byte());
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn arbitrary_bytes_never_panic_the_project_reader() {
+        let palette = test_palette();
+        let mut rng = Lcg::new(0x5eed_0000_0000_0003);
+        for len in 0..=512 {
+            let mut bytes = vec![0u8; len];
+            for byte in &mut bytes {
+                *byte = rng.byte();
+            }
+            let _ = decode_project(&bytes, &palette);
+        }
+
+        // Valid magic/version with random tagged sections.
+        for _ in 0..500 {
+            let mut out = ByteWriter::new();
+            out.raw(&MAGIC);
+            out.u16(VERSION);
+            for _ in 0..rng.below(6) {
+                let tag = [rng.byte(), rng.byte(), rng.byte(), rng.byte()];
+                out.raw(&tag);
+                let len = rng.below(96) as u64;
+                out.u64(len);
+                let mut payload = vec![0u8; len as usize];
+                for byte in &mut payload {
+                    *byte = rng.byte();
+                }
+                out.raw(&payload);
+            }
+            let _ = decode_project(&out.finish(), &palette);
+        }
+    }
+
+    #[test]
+    fn mutated_projects_never_panic_the_reader() {
+        let palette = test_palette();
+        let base = encode_project(&sample_project(), &palette).unwrap();
+        let mut rng = Lcg::new(0x5eed_0000_0000_0004);
+        for _ in 0..2_000 {
+            let bytes = mutate(&base, &mut rng);
+            let _ = decode_project(&bytes, &palette);
+        }
+    }
+
+    #[test]
+    fn truncated_projects_never_panic_or_half_decode() {
+        let palette = test_palette();
+        let base = encode_project(&sample_project(), &palette).unwrap();
+        for len in 0..base.len() {
+            match decode_project(&base[..len], &palette) {
+                Ok(project) => {
+                    // A prefix can still be valid when the cut only removed
+                    // optional trailing sections, but it must stay coherent.
+                    assert!(!project.layers.layers.is_empty());
+                    assert!(valid_dims(project.meta.dims));
+                }
+                Err(err) => assert!(!err.offenders.is_empty()),
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_chunk_decompression_is_rejected() {
+        let bomb = zstd::bulk::compress(&vec![0u8; CHUNK_VOL * 8], 3).unwrap();
+        let mut payload = ByteWriter::new();
+        payload.u32(1);
+        payload.i32(0);
+        payload.i32(0);
+        payload.i32(0);
+        payload.u32(bomb.len() as u32);
+        payload.raw(&bomb);
+        let mut errors = FormatError::default();
+        let _ = decode_chunk_list(
+            &payload.finish(),
+            [32, 32, 32],
+            &BTreeMap::new(),
+            &mut errors,
+        );
+        assert!(
+            !errors.is_empty(),
+            "a chunk expanding past CHUNK_VOL must be rejected"
+        );
+    }
+
+    #[test]
+    fn layer_count_cap_is_enforced_on_read_and_write() {
+        let palette = test_palette();
+        let mut project = sample_project();
+        while project.layers.layers.len() <= LAYER_MAX {
+            project.layers.add_layer("Extra");
+        }
+        let err = encode_project(&project, &palette).unwrap_err();
+        assert!(err.offenders.iter().any(|o| o.contains("saved cap")));
+
+        let mut payload = ByteWriter::new();
+        payload.u16(0);
+        payload.u16((LAYER_MAX + 1) as u16);
+        let mut errors = FormatError::default();
+        assert!(decode_layers(
+            &payload.finish(),
+            [32, 32, 32],
+            &BTreeMap::new(),
+            &mut errors
+        )
+        .is_none());
+        assert!(errors.offenders.iter().any(|o| o.contains("the cap is")));
     }
 }

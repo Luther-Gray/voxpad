@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="top" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#93cc72"/>
+      <stop offset="1" stop-color="#6f9e4f"/>
+    </linearGradient>
+  </defs>
+  <!-- Isometric voxel stamp: moss top, shaded sides, cyan selection inset. -->
+  <polygon points="64,30 108,55 64,80 20,55"
+           fill="url(#top)" stroke="#1b2416" stroke-width="4" stroke-linejoin="round"/>
+  <polygon points="20,55 64,80 64,118 20,93"
+           fill="#4e6e3a" stroke="#1b2416" stroke-width="4" stroke-linejoin="round"/>
+  <polygon points="108,55 64,80 64,118 108,93"
+           fill="#628c46" stroke="#1b2416" stroke-width="4" stroke-linejoin="round"/>
+  <polygon points="64,45 85,57 64,69 43,57"
+           fill="none" stroke="#38e0ff" stroke-width="4" stroke-linejoin="round"/>
+</svg>

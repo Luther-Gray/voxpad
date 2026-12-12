@@ -18,7 +18,7 @@ pub fn new_project(editor: &mut Editor, render: &mut RenderState, frame: &mut Fr
     editor.lights.clear();
     editor.dragging_light = None;
     editor.light_axis_drag = None;
-    editor.selection = None;
+    editor.clear_selection();
     editor.mask.clear();
     editor.mask_anchor = None;
     editor.mask_preview = None;
@@ -28,7 +28,6 @@ pub fn new_project(editor: &mut Editor, render: &mut RenderState, frame: &mut Fr
     editor.last_place_cell = None;
     editor.line_anchor = None;
     editor.shape_anchor = None;
-    editor.select_anchor = None;
     editor.move_anchor = None;
     editor.extrude_anchor = None;
     editor.extrude_region.clear();
@@ -76,15 +75,14 @@ pub fn load_project(editor: &mut Editor, render: &mut RenderState, frame: &mut F
             editor.anchor = project.meta.anchor;
             editor.placement_flags = project.meta.placement_flags;
             editor.history.clear();
-            editor.selection = None;
+            editor.clear_selection();
             editor.mask.clear();
             editor.mask_anchor = None;
             editor.mask_preview = None;
             editor.last_place_cell = None;
             editor.line_anchor = None;
             editor.shape_anchor = None;
-            editor.select_anchor = None;
-            editor.move_anchor = None;
+                    editor.move_anchor = None;
             editor.extrude_anchor = None;
             editor.extrude_region.clear();
             editor.extrude_distance = 0;
@@ -106,20 +104,25 @@ pub fn load_project(editor: &mut Editor, render: &mut RenderState, frame: &mut F
     }
 }
 
-pub fn load_palette_file(editor: &mut Editor, render: &mut RenderState) {
+pub fn load_palette_file(editor: &mut Editor, render: &mut RenderState) -> bool {
     match load_palette(std::path::Path::new(&editor.palette_path)) {
         Ok(palette) => {
             let count = palette.paintable_count();
             editor.palette = palette;
             editor.palette_source = format!("Loaded {}", editor.palette_path);
             editor.ensure_valid_material();
+            editor.error_detail = None;
             editor.status.info(format!(
                 "Palette loaded: {count} paintable materials (of 255). Existing voxels keep their slots; reload the project to re-resolve material ids."
             ));
             render.rebuild_all = true;
             render.mini_dirty = 2;
+            true
         }
-        Err(error) => editor.set_error(error),
+        Err(error) => {
+            editor.set_error(error);
+            false
+        }
     }
 }
 

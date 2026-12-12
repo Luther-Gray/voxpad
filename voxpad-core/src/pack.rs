@@ -863,4 +863,99 @@ mod tests {
         sorted.sort_by_key(|c| sort_key(*c));
         assert_eq!(coords, sorted);
     }
+
+    // --- deterministic reader fuzzing ------------------------------------
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                0
+            } else {
+                (self.next() % bound as u64) as usize
+            }
+        }
+
+        fn byte(&mut self) -> u8 {
+            (self.next() >> 33) as u8
+        }
+    }
+
+    fn mutate(base: &[u8], rng: &mut Lcg) -> Vec<u8> {
+        let mut bytes = base.to_vec();
+        match rng.below(5) {
+            0 => {
+                let index = rng.below(bytes.len());
+                bytes[index] ^= 1 << rng.below(8);
+            }
+            1 => {
+                let index = rng.below(bytes.len());
+                bytes.truncate(index);
+            }
+            2 => {
+                let index = rng.below(bytes.len());
+                bytes.insert(index, rng.byte());
+            }
+            3 => {
+                let index = rng.below(bytes.len());
+                bytes[index] = rng.byte();
+            }
+            _ => {
+                bytes.push(rng.byte());
+                bytes.push(rng.byte());
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn arbitrary_bytes_never_panic_the_pack_reader() {
+        let palette = test_palette();
+        let mut rng = Lcg::new(0x5eed_0000_0000_0001);
+        for len in 0..=512 {
+            let mut bytes = vec![0u8; len];
+            for byte in &mut bytes {
+                *byte = rng.byte();
+            }
+            let _ = decode(&bytes, &palette);
+            let _ = decode_structural(&bytes);
+        }
+    }
+
+    #[test]
+    fn mutated_packs_never_panic_the_reader() {
+        let palette = test_palette();
+        let base = encode_stamp(&golden_stamp(), &palette).unwrap();
+        let mut rng = Lcg::new(0x5eed_0000_0000_0002);
+        for _ in 0..2_000 {
+            let bytes = mutate(&base, &mut rng);
+            let _ = decode(&bytes, &palette);
+            let _ = decode_structural(&bytes);
+        }
+    }
+
+    #[test]
+    fn every_truncation_of_a_valid_pack_is_an_error() {
+        let palette = test_palette();
+        let base = encode_stamp(&golden_stamp(), &palette).unwrap();
+        for len in 0..base.len() {
+            assert!(
+                decode(&base[..len], &palette).is_err(),
+                "prefix of {len} bytes decoded successfully"
+            );
+        }
+    }
 }

@@ -3,22 +3,153 @@
 //! never part of the document, never exported.
 
 use crate::gizmo::GizmoState;
+use crate::lights::FRONT_LAYER;
 use crate::state::{Editor, UiGate};
 use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
 use glam::IVec3;
 use voxpad_core::picking::Hit;
+use voxpad_core::select::AabbSel;
 
 #[derive(Default, Reflect, GizmoConfigGroup)]
 pub struct OverlayGizmos;
+
+/// Fixed-size player stand-in beside the volume (16 wide × 32 tall × 8 deep
+/// voxels; 32 voxels = 2 m). Chrome only, never part of the document.
+#[derive(Component)]
+pub struct PlayerScaleBox;
+
+/// The player is 2 m = 32 voxels tall; keep these world units fixed for every
+/// workspace volume so the reference never lies.
+pub const PLAYER_SCALE: Vec3 = Vec3::new(16.0, 32.0, 8.0);
+const PLAYER_GAP: f32 = 4.0;
+
+/// Bounds of the stand-in: on the floor, beyond the +X face, centred in Z.
+pub fn player_scale_bounds(dims: [u16; 3]) -> (Vec3, Vec3) {
+    let x0 = dims[0] as f32 + PLAYER_GAP;
+    let z0 = (dims[2] as f32 - PLAYER_SCALE.z) * 0.5;
+    (
+        Vec3::new(x0, 0.0, z0),
+        Vec3::new(
+            x0 + PLAYER_SCALE.x,
+            PLAYER_SCALE.y,
+            z0 + PLAYER_SCALE.z,
+        ),
+    )
+}
+
+/// Marching-ants selection outline. Rendered by the front camera (layer 4) so
+/// it stays visible inside geometry, with a dashed style the config animates.
+#[derive(Default, Reflect, GizmoConfigGroup)]
+pub struct SelectionGizmos;
+
+/// Cached crease edges for the current selection, rebuilt only when the
+/// selection revision changes.
+#[derive(Resource, Default)]
+pub struct SelectionOutline {
+    revision: u64,
+    edges: Vec<[Vec3; 2]>,
+    /// Used when the set is too large to outline; falls back to its bounds.
+    fallback: Option<AabbSel>,
+}
+
+const MAX_OUTLINE_CELLS: usize = 50_000;
+const MAX_ANT_EDGES: usize = 20_000;
 
 pub fn configure_overlay_gizmos(mut store: ResMut<GizmoConfigStore>) {
     let (config, _) = store.config_mut::<OverlayGizmos>();
     config.render_layers = RenderLayers::layer(3);
     config.line.width = 1.5;
+
+    let (config, _) = store.config_mut::<SelectionGizmos>();
+    config.render_layers = RenderLayers::layer(FRONT_LAYER);
+    config.line.width = 2.5;
+    config.line.style = GizmoLineStyle::Dashed {
+        gap_scale: 2.0,
+        line_scale: 2.0,
+    };
 }
 
-fn draw_box(gizmos: &mut Gizmos<OverlayGizmos>, min: Vec3, max: Vec3, color: Color) {
+pub fn animate_selection_gizmos(time: Res<Time>, mut store: ResMut<GizmoConfigStore>) {
+    let (config, _) = store.config_mut::<SelectionGizmos>();
+    config.line.animation_offset = (time.elapsed_secs() * 6.0) % 2.0;
+}
+
+pub fn setup_player_scale(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let material = materials.add(StandardMaterial {
+        base_color: Color::srgba(0.55, 0.78, 1.0, 0.08),
+        unlit: true,
+        alpha_mode: AlphaMode::Blend,
+        cull_mode: None,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(1.0, 1.0, 1.0))),
+        MeshMaterial3d(material),
+        Transform::IDENTITY,
+        Visibility::Hidden,
+        RenderLayers::layer(3),
+        PlayerScaleBox,
+    ));
+}
+
+pub fn sync_player_scale(
+    editor: Res<Editor>,
+    mut boxes: Query<(&mut Transform, &mut Visibility), With<PlayerScaleBox>>,
+) {
+    let (min, max) = player_scale_bounds(editor.layers.dims());
+    let centre = (min + max) * 0.5;
+    let size = max - min;
+    for (mut transform, mut visibility) in &mut boxes {
+        transform.translation = centre;
+        transform.scale = size;
+        *visibility = if editor.show_player_scale {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+}
+
+pub fn update_selection_outline(editor: Res<Editor>, mut outline: ResMut<SelectionOutline>) {
+    if outline.revision == editor.selection_revision {
+        return;
+    }
+    outline.revision = editor.selection_revision;
+    outline.edges.clear();
+    outline.fallback = None;
+
+    let Some(selection) = &editor.selection else {
+        return;
+    };
+    if selection.is_empty() {
+        return;
+    }
+    if selection.len() > MAX_OUTLINE_CELLS {
+        outline.fallback = selection.bounds();
+        return;
+    }
+    let edges = selection.outline_edges();
+    if edges.len() > MAX_ANT_EDGES {
+        outline.fallback = selection.bounds();
+    } else {
+        outline.edges = edges
+            .into_iter()
+            .map(|(start, end)| [start.as_vec3(), end.as_vec3()])
+            .collect();
+    }
+}
+
+fn draw_box<G: GizmoConfigGroup>(
+    gizmos: &mut Gizmos<G>,
+    min: Vec3,
+    max: Vec3,
+    color: Color,
+) {
     let corners = [
         Vec3::new(min.x, min.y, min.z),
         Vec3::new(max.x, min.y, min.z),
@@ -60,6 +191,8 @@ fn target_cell(hit: Hit) -> IVec3 {
 
 pub fn draw_editor_overlays(
     mut gizmos: Gizmos<OverlayGizmos>,
+    mut ants: Gizmos<SelectionGizmos>,
+    outline: Res<SelectionOutline>,
     editor: Res<Editor>,
     gate: Res<UiGate>,
     gizmo: Res<GizmoState>,
@@ -105,6 +238,12 @@ pub fn draw_editor_overlays(
 
     draw_box(&mut gizmos, Vec3::ZERO, size, volume_color);
 
+    // Player stand-in: fixed 16 × 32 × 8 beside the volume, on the floor.
+    if editor.show_player_scale {
+        let (min, max) = player_scale_bounds(dims);
+        draw_box(&mut gizmos, min, max, Color::srgba(0.55, 0.8, 1.0, 0.9));
+    }
+
     // Mirror planes.
     if editor.mirror.x {
         let x = dims[0] as f32 * 0.5;
@@ -134,13 +273,19 @@ pub fn draw_editor_overlays(
         );
     }
 
-    if let Some(selection) = editor.selection {
+    // Marching ants: crease edges of the true selection set, or its bounds
+    // when the set is too large to outline cheaply.
+    let ant_color = Color::srgb(1.0, 0.85, 0.2);
+    if let Some(bounds) = outline.fallback {
         draw_box(
-            &mut gizmos,
-            selection.min.as_vec3() - Vec3::splat(0.02),
-            (selection.max + IVec3::ONE).as_vec3() + Vec3::splat(0.02),
-            Color::srgb(1.0, 0.85, 0.2),
+            &mut ants,
+            bounds.min.as_vec3() - Vec3::splat(0.02),
+            (bounds.max + IVec3::ONE).as_vec3() + Vec3::splat(0.02),
+            ant_color,
         );
+    }
+    for [start, end] in &outline.edges {
+        ants.line(*start, *end, ant_color);
     }
 
     if let Some(preview) = editor.mask_preview {
@@ -248,5 +393,29 @@ pub fn draw_editor_overlays(
             centre + Vec3::splat(0.18),
             color,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn player_scale_is_fixed_and_outside_every_volume() {
+        for dims in [
+            [32u16, 32, 32],
+            [64, 64, 64],
+            [128, 64, 256],
+            [512, 512, 512],
+        ] {
+            let (min, max) = player_scale_bounds(dims);
+            let size = max - min;
+            assert!((size - PLAYER_SCALE).abs().max_element() < 1e-6);
+            assert!(min.x >= dims[0] as f32 + PLAYER_GAP - 1e-6);
+            assert_eq!(min.y, 0.0);
+            assert_eq!(max.y, 32.0);
+            // Centred on the volume's Z extent.
+            assert!(((min.z + max.z) * 0.5 - dims[2] as f32 * 0.5).abs() < 1e-6);
+        }
     }
 }

@@ -10,6 +10,9 @@ use std::collections::{HashMap, HashSet};
 
 pub const DEFAULT_DIMS: [u16; 3] = [64, 64, 64];
 pub const ALLOWED_DIMS: [u16; 5] = [32, 64, 128, 256, 512];
+/// Upper bound on saved layers; keeps the `LAYR` u16 count and the in-memory
+/// stack bounded when a malformed project asks for thousands of layers.
+pub const LAYER_MAX: usize = 256;
 
 pub fn valid_dims(dims: [u16; 3]) -> bool {
     dims.iter()

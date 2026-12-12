@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=voxpad
+GenericName=Voxel Stamp Editor
+Comment=Micro-voxel stamp editor for Voxterra
+Exec=voxpad
+Icon=voxpad
+Terminal=false
+Categories=Graphics;3DGraphics;
+Keywords=voxel;3d;editor;stamp;voxterra;
+StartupNotify=true
+StartupWMClass=voxpad

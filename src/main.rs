@@ -2,6 +2,7 @@
 //! Canonical plan: ROADMAP.md. All editable logic lives in voxpad-core.
 
 mod camera;
+mod file_dialog;
 mod gizmo;
 mod lights;
 mod miniview;
@@ -49,7 +50,10 @@ fn main() {
         })
         .init_resource::<render::RemeshQueue>()
         .init_resource::<render::RelightCache>()
+        .init_resource::<overlay::SelectionOutline>()
+        .init_resource::<file_dialog::PaletteDialog>()
         .init_gizmo_group::<overlay::OverlayGizmos>()
+        .init_gizmo_group::<overlay::SelectionGizmos>()
         .add_systems(
             Startup,
             (
@@ -59,6 +63,7 @@ fn main() {
                 gizmo::setup_gizmo,
                 miniview::setup_mini_view,
                 overlay::configure_overlay_gizmos,
+                overlay::setup_player_scale,
                 lights::setup_light_markers,
             )
                 .chain(),
@@ -68,7 +73,7 @@ fn main() {
             (
                 gizmo::update_gizmo_viewport,
                 gizmo::sync_gizmo_camera,
-                lights::sync_light_camera,
+                lights::sync_front_overlay_camera,
                 gizmo::gizmo_drag_system,
                 lights::light_marker_input_system,
                 tools::tool_input_system,
@@ -82,6 +87,9 @@ fn main() {
                 render::remesh_system,
                 render::update_hover_cursor_system,
                 miniview::mini_view_tick_system,
+                overlay::update_selection_outline,
+                overlay::animate_selection_gizmos,
+                overlay::sync_player_scale,
                 overlay::draw_editor_overlays,
             )
                 .chain(),

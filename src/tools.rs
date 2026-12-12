@@ -6,7 +6,7 @@ use crate::camera::{camera_pose, FrameRequest};
 use crate::gizmo::GizmoState;
 use crate::ops;
 use crate::render::RenderState;
-use crate::state::{Editor, MaskMode, Tool, UiGate};
+use crate::state::{Editor, MaskMode, MoveDrag, SelectDrag, Tool, UiGate};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_panorbit_camera::PanOrbitCamera;
@@ -15,7 +15,8 @@ use std::f32::consts::FRAC_PI_2;
 use voxpad_core::picking::{pick_with, Hit};
 use voxpad_core::sculpt::{brush_cells, sculpt_changes, SculptMode};
 use voxpad_core::select::{
-    connected_face_region, extrude_changes, move_changes, nudge_delta, AabbSel,
+    connected_face_region, extrude_changes, move_changes, nudge_delta, AabbSel, SelectOp,
+    Selection, SELECTION_CELL_LIMIT,
 };
 use voxpad_core::shapes::{flood_changes, flood_region, line, lock_aspect, shape_cells};
 
@@ -260,6 +261,55 @@ fn clamp_selection(editor: &Editor, selection: AabbSel) -> AabbSel {
     }
 }
 
+fn select_op(shift: bool, ctrl: bool) -> SelectOp {
+    if shift {
+        SelectOp::Add
+    } else if ctrl {
+        SelectOp::Subtract
+    } else {
+        SelectOp::Replace
+    }
+}
+
+/// Recompute the box-select preview only when the box actually changed.
+fn preview_box_selection(editor: &mut Editor, aabb: AabbSel) {
+    let Some(drag) = editor.select_drag.as_ref() else {
+        return;
+    };
+    let aabb = clamp_selection(editor, aabb);
+    if drag.preview == Some(aabb) {
+        return;
+    }
+    if aabb.volume() > SELECTION_CELL_LIMIT as u64 {
+        if let Some(drag) = editor.select_drag.as_mut() {
+            drag.preview = Some(aabb);
+        }
+        editor.status.error(format!(
+            "Selection: box is too large ({SELECTION_CELL_LIMIT} cells max)."
+        ));
+        return;
+    }
+    let next = Selection::apply_aabb(&drag.base, aabb, drag.op);
+    if next.len() > SELECTION_CELL_LIMIT {
+        if let Some(drag) = editor.select_drag.as_mut() {
+            drag.preview = Some(aabb);
+        }
+        editor.status.error(format!(
+            "Selection: too large ({SELECTION_CELL_LIMIT} cells max)."
+        ));
+        return;
+    }
+    if let Some(drag) = editor.select_drag.as_mut() {
+        drag.preview = Some(aabb);
+    }
+    editor.set_selection(Some(next));
+}
+
+fn selection_status(editor: &mut Editor) {
+    let count = editor.selection.as_ref().map_or(0, Selection::len);
+    editor.status.info(format!("Selection: {count} cells"));
+}
+
 fn sample_eyedropper(editor: &mut Editor, hit: Hit) {
     let slot = editor.layers.slot_at(hit.cell);
     if slot == 0 {
@@ -399,8 +449,7 @@ pub fn tool_input_system(
             } else if keys.just_pressed(KeyCode::KeyN) {
                 ops::new_project(editor, &mut render, &mut frame);
             } else if keys.just_pressed(KeyCode::KeyD) {
-                editor.selection = None;
-                editor.select_anchor = None;
+                editor.clear_selection();
                 editor.status.info("Deselected");
             }
         } else {
@@ -454,7 +503,7 @@ pub fn tool_input_system(
 
     // Arrow-key nudge for the Move tool (←/→ X, ↑/↓ Z, Shift+↑/↓ Y).
     if !gate.wants_keyboard && editor.tool == Tool::Move && !editor.suppress_press {
-        if let Some(selection) = editor.selection {
+        let nudge = editor.selection.as_ref().map(|selection| {
             let delta = nudge_delta(
                 keys.just_pressed(KeyCode::ArrowLeft),
                 keys.just_pressed(KeyCode::ArrowRight),
@@ -462,19 +511,23 @@ pub fn tool_input_system(
                 keys.just_pressed(KeyCode::ArrowDown),
                 shift,
             );
+            (selection.clone(), delta)
+        });
+        if let Some((original, delta)) = nudge {
             if delta != IVec3::ZERO {
+                let cells: Vec<IVec3> = original.cells().copied().collect();
                 let changes = {
                     let grid = editor.layers.active_grid();
-                    move_changes(grid, selection, delta)
+                    move_changes(grid, &cells, delta)
                 };
                 if !changes.is_empty() {
                     begin_stroke(editor);
                     write_changes(editor, changes, false);
                     end_stroke(editor);
-                    let mut moved = selection;
-                    moved.min += delta;
-                    moved.max += delta;
-                    editor.selection = Some(clamp_selection(editor, moved));
+                    let mut moved = original;
+                    moved.translate(delta);
+                    moved.retain_in_bounds(editor.layers.dims());
+                    editor.set_selection(Some(moved));
                     editor.status.info(format!("Nudged selection by {}", fmt(delta)));
                 }
             }
@@ -512,8 +565,11 @@ pub fn tool_input_system(
                 end_stroke(editor);
             }
             editor.shape_anchor = None;
-            editor.select_anchor = None;
-            editor.move_anchor = None;
+            editor.select_drag = None;
+            if let Some(drag) = editor.move_anchor.take() {
+                // The move was aborted before release; drop the phantom preview.
+                editor.set_selection(Some(drag.original));
+            }
             editor.extrude_anchor = None;
             editor.extrude_region.clear();
             editor.extrude_distance = 0;
@@ -557,15 +613,23 @@ pub fn tool_input_system(
             Tool::Select if double_click && hit.hit_voxel => {
                 let composite = editor.layers.composite();
                 let region = flood_region(&composite, hit.cell);
-                if let Some(first) = region.first().copied() {
-                    let mut min = first;
-                    let mut max = first;
-                    for cell in &region {
-                        min = min.min(*cell);
-                        max = max.max(*cell);
+                if region.len() > SELECTION_CELL_LIMIT {
+                    editor.status.error(format!(
+                        "Selection: region is too large ({SELECTION_CELL_LIMIT} cells max)."
+                    ));
+                } else {
+                    let op = select_op(shift, ctrl);
+                    let base = editor.selection.clone().unwrap_or_default();
+                    let next = Selection::apply_cells(&base, &region, op);
+                    if next.len() > SELECTION_CELL_LIMIT {
+                        editor.status.error(format!(
+                            "Selection: too large ({SELECTION_CELL_LIMIT} cells max)."
+                        ));
+                    } else {
+                        let count = next.len();
+                        editor.set_selection(Some(next));
+                        editor.status.info(format!("Selection: {count} cells"));
                     }
-                    editor.selection = Some(clamp_selection(editor, AabbSel { min, max }));
-                    editor.status.info(format!("Fuzzy selected {} cells", region.len()));
                 }
                 editor.suppress_press = true;
             }
@@ -616,11 +680,23 @@ pub fn tool_input_system(
                 } else {
                     0
                 };
-                editor.select_anchor = Some((hit.cell, axis));
-                editor.selection = Some(clamp_selection(
+                let op = select_op(shift, ctrl);
+                let base = if op == SelectOp::Replace {
+                    Selection::default()
+                } else {
+                    editor.selection.clone().unwrap_or_default()
+                };
+                editor.select_drag = Some(SelectDrag {
+                    anchor: hit.cell,
+                    axis,
+                    base,
+                    op,
+                    preview: None,
+                });
+                preview_box_selection(
                     editor,
                     AabbSel::on_plane(axis, hit.cell[axis], hit.cell, hit.cell),
-                ));
+                );
             }
             Tool::Mask => match editor.mask_mode {
                 MaskMode::Brush => {
@@ -645,9 +721,13 @@ pub fn tool_input_system(
                 }
             },
             Tool::Move => {
-                if let Some(selection) = editor.selection {
+                if let Some(selection) = &editor.selection {
                     if selection.contains(hit.cell) {
-                        editor.move_anchor = Some((hit.cell, selection));
+                        editor.move_anchor = Some(MoveDrag {
+                            start: hit.cell,
+                            original: selection.clone(),
+                            preview_delta: IVec3::ZERO,
+                        });
                     } else {
                         editor.status.error("Move: click inside the selection.");
                     }
@@ -717,11 +797,15 @@ pub fn tool_input_system(
                     brush_stroke_at(editor, hit, editor.tool, false);
                 }
                 Tool::Select => {
-                    if let Some((anchor, axis)) = editor.select_anchor {
-                        editor.selection = Some(clamp_selection(
+                    let anchor = editor
+                        .select_drag
+                        .as_ref()
+                        .map(|drag| (drag.anchor, drag.axis));
+                    if let Some((anchor, axis)) = anchor {
+                        preview_box_selection(
                             editor,
                             AabbSel::on_plane(axis, anchor[axis], anchor, hit.cell),
-                        ));
+                        );
                     }
                 }
                 Tool::Mask => match editor.mask_mode {
@@ -739,12 +823,18 @@ pub fn tool_input_system(
                     }
                 },
                 Tool::Move => {
-                    if let Some((start, original)) = editor.move_anchor {
-                        let delta = hit.cell - start;
+                    let next = editor.move_anchor.as_ref().and_then(|drag| {
+                        let delta = hit.cell - drag.start;
+                        (delta != drag.preview_delta).then(|| (drag.original.clone(), delta))
+                    });
+                    if let Some((original, delta)) = next {
                         let mut moved = original;
-                        moved.min += delta;
-                        moved.max += delta;
-                        editor.selection = Some(clamp_selection(editor, moved));
+                        moved.translate(delta);
+                        moved.retain_in_bounds(editor.layers.dims());
+                        if let Some(drag) = editor.move_anchor.as_mut() {
+                            drag.preview_delta = delta;
+                        }
+                        editor.set_selection(Some(moved));
                     }
                 }
                 Tool::Eyedropper => sample_eyedropper(editor, hit),
@@ -775,38 +865,36 @@ pub fn tool_input_system(
                 }
             }
             Tool::Select => {
-                if let Some(selection) = editor.selection {
-                    editor.status.info(format!(
-                        "Selected {} × {} × {}",
-                        selection.max.x - selection.min.x + 1,
-                        selection.max.y - selection.min.y + 1,
-                        selection.max.z - selection.min.z + 1
-                    ));
-                }
-                editor.select_anchor = None;
+                editor.select_drag = None;
+                selection_status(editor);
             }
             Tool::Move => {
-                if let (Some((start, original)), Some(hit)) = (editor.move_anchor.take(), hit) {
-                    let delta = hit.cell - start;
-                    if delta != IVec3::ZERO {
-                        if original.volume() > 2_000_000 {
-                            editor
-                                .status
-                                .error("Move: selection is too large (2,000,000 cells max).");
-                        } else {
-                            let changes = {
-                                let grid = editor.layers.active_grid();
-                                move_changes(grid, original, delta)
-                            };
-                            begin_stroke(editor);
-                            write_changes(editor, changes, false);
-                            end_stroke(editor);
-                            let mut moved = original;
-                            moved.min += delta;
-                            moved.max += delta;
-                            editor.selection = Some(clamp_selection(editor, moved));
-                            editor.status.info(format!("Moved selection by {}", fmt(delta)));
-                        }
+                if let Some(drag) = editor.move_anchor.take() {
+                    let delta = hit.map_or(IVec3::ZERO, |hit| hit.cell - drag.start);
+                    if delta == IVec3::ZERO {
+                        // No net move (or the cursor left the model): keep the
+                        // original set instead of leaving a phantom preview.
+                        editor.set_selection(Some(drag.original));
+                    } else if drag.original.len() > SELECTION_CELL_LIMIT {
+                        editor.set_selection(Some(drag.original));
+                        editor.status.error(format!(
+                            "Move: selection is too large ({SELECTION_CELL_LIMIT} cells max)."
+                        ));
+                    } else {
+                        let cells: Vec<IVec3> = drag.original.cells().copied().collect();
+                        let changes = {
+                            let grid = editor.layers.active_grid();
+                            move_changes(grid, &cells, delta)
+                        };
+                        begin_stroke(editor);
+                        write_changes(editor, changes, false);
+                        end_stroke(editor);
+                        let mut moved = drag.original;
+                        moved.translate(delta);
+                        moved.retain_in_bounds(editor.layers.dims());
+                        let count = moved.len();
+                        editor.set_selection(Some(moved));
+                        editor.status.info(format!("Moved {count} cells by {}", fmt(delta)));
                     }
                 }
             }

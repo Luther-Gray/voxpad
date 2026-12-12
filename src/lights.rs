@@ -1,8 +1,8 @@
-//! Light markers and light dragging.
+//! Light markers and light dragging, plus the shared front chrome camera.
 //!
-//! The marker cube and the XYZ drag handles live on their own render layer,
-//! drawn by a dedicated camera that clears depth first. That keeps them
-//! visible — and grabbable — even when the light sits inside solid geometry.
+//! The marker cube, the XYZ drag handles and the selection ants live on render
+//! layer 4, drawn by a dedicated camera that clears depth first. That keeps
+//! them visible — and grabbable — even when they sit inside solid geometry.
 //! The mini-viewport never sees this layer.
 
 use crate::render::RenderState;
@@ -19,7 +19,8 @@ use std::collections::HashMap;
 
 /// Draw order: main scene (0), view cube (1), light chrome (2).
 const LIGHT_CAMERA_ORDER: isize = 2;
-const MARKER_LAYER: usize = 4;
+/// Chrome layer rendered by the front camera (light markers, selection ants).
+pub const FRONT_LAYER: usize = 4;
 
 const CUBE_SIZE: f32 = 0.34;
 const AXIS_LEN: f32 = 1.5;
@@ -35,7 +36,7 @@ const AXIS_PICK_RADIUS: f32 = 0.16;
 const AXIS_MIN_DENOM: f32 = 0.02;
 
 #[derive(Component)]
-pub struct LightCamera;
+pub struct FrontOverlayCamera;
 
 #[derive(Component)]
 pub struct LightMarker(pub u8);
@@ -74,9 +75,9 @@ pub fn setup_light_markers(
         },
         Tonemapping::None,
         DebandDither::Disabled,
-        RenderLayers::layer(MARKER_LAYER),
+        RenderLayers::layer(FRONT_LAYER),
         PrimaryEguiContext,
-        LightCamera,
+        FrontOverlayCamera,
     ));
 
     let cube_material = materials.add(StandardMaterial {
@@ -127,11 +128,11 @@ pub fn setup_light_markers(
     });
 }
 
-/// The marker camera mirrors the main camera so the chrome lines up exactly;
+/// The front camera mirrors the main camera so the chrome lines up exactly;
 /// only its depth buffer (and render layers) differ.
-pub fn sync_light_camera(
-    main: Query<&Transform, (With<PanOrbitCamera>, Without<LightCamera>)>,
-    mut light: Query<&mut Transform, With<LightCamera>>,
+pub fn sync_front_overlay_camera(
+    main: Query<&Transform, (With<PanOrbitCamera>, Without<FrontOverlayCamera>)>,
+    mut light: Query<&mut Transform, With<FrontOverlayCamera>>,
 ) {
     let Ok(main) = main.single() else {
         return;
@@ -210,7 +211,7 @@ fn spawn_light_marker(commands: &mut Commands, markers: &LightMarkers, id: u8) -
         .spawn((
             Transform::IDENTITY,
             Visibility::Visible,
-            RenderLayers::layer(MARKER_LAYER),
+            RenderLayers::layer(FRONT_LAYER),
             LightMarker(id),
         ))
         .id();
@@ -219,7 +220,7 @@ fn spawn_light_marker(commands: &mut Commands, markers: &LightMarkers, id: u8) -
         parent.spawn((
             Mesh3d(markers.cube.clone()),
             MeshMaterial3d(markers.cube_material.clone()),
-            RenderLayers::layer(MARKER_LAYER),
+            RenderLayers::layer(FRONT_LAYER),
         ));
         for axis in 0..3 {
             let direction = axis_direction(axis);
@@ -232,7 +233,7 @@ fn spawn_light_marker(commands: &mut Commands, markers: &LightMarkers, id: u8) -
                     rotation,
                     scale: Vec3::new(1.0, shaft_len, 1.0),
                 },
-                RenderLayers::layer(MARKER_LAYER),
+                RenderLayers::layer(FRONT_LAYER),
                 LightAxis { light: id, axis },
             ));
             parent.spawn((
@@ -243,7 +244,7 @@ fn spawn_light_marker(commands: &mut Commands, markers: &LightMarkers, id: u8) -
                     rotation,
                     scale: Vec3::ONE,
                 },
-                RenderLayers::layer(MARKER_LAYER),
+                RenderLayers::layer(FRONT_LAYER),
                 LightAxis { light: id, axis },
             ));
         }

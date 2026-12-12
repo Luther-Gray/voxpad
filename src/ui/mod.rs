@@ -17,6 +17,7 @@ use voxpad_core::pack::{
 use voxpad_core::project::CameraPose;
 use voxpad_core::light::LIGHT_MAX;
 use voxpad_core::sculpt::SculptMode;
+use voxpad_core::select::AabbSel;
 use voxpad_core::shapes::ShapeKind;
 
 struct SwatchInfo {
@@ -74,12 +75,17 @@ fn info(ui: &mut egui::Ui, text: &str, tip: &str) {
     ui.label(text).on_hover_text(tip);
 }
 
-fn selection_size(editor: &Editor) -> Option<(i32, i32, i32)> {
-    editor.selection.map(|selection| {
+fn selection_size(editor: &Editor) -> Option<(usize, i32, i32, i32)> {
+    editor.selection.as_ref().map(|selection| {
+        let bounds = selection.bounds().unwrap_or(AabbSel {
+            min: IVec3::ZERO,
+            max: IVec3::ZERO,
+        });
         (
-            selection.max.x - selection.min.x + 1,
-            selection.max.y - selection.min.y + 1,
-            selection.max.z - selection.min.z + 1,
+            selection.len(),
+            bounds.max.x - bounds.min.x + 1,
+            bounds.max.y - bounds.min.y + 1,
+            bounds.max.z - bounds.min.z + 1,
         )
     })
 }
@@ -180,23 +186,23 @@ fn tool_options(ui: &mut egui::Ui, editor: &mut Editor, tool: Tool) {
                 .on_hover_text("Crease removes solid cells with at least this many solid 26-neighbours.");
         }
         Tool::Select => {
-            if let Some((x, y, z)) = selection_size(editor) {
-                ui.label(format!("selection {x} × {y} × {z}"));
+            if let Some((cells, x, y, z)) = selection_size(editor) {
+                ui.label(format!("{cells} cells · {x} × {y} × {z}"))
+                    .on_hover_text("Exact selected cell count; the dimensions are the tight bounds.");
             } else {
                 ui.label("no selection");
             }
             if ui
                 .button("Clear selection (Ctrl+D)")
-                .on_hover_text("Remove the selection AABB. The model is untouched.")
+                .on_hover_text("Remove the selection. The model is untouched.")
                 .clicked()
             {
-                editor.selection = None;
-                editor.select_anchor = None;
+                editor.clear_selection();
             }
             info(
                 ui,
-                "Drag a face to box-select.",
-                "Double-click a voxel to flood-select its connected region as an AABB.",
+                "Drag a face to box-select. Shift adds, Ctrl removes.",
+                "Double-click a voxel to flood-select its connected region exactly (Shift adds, Ctrl removes).",
             );
         }
         Tool::Mask => {
@@ -241,8 +247,8 @@ fn tool_options(ui: &mut egui::Ui, editor: &mut Editor, tool: Tool) {
             }
         }
         Tool::Move => {
-            if let Some((x, y, z)) = selection_size(editor) {
-                ui.label(format!("selection {x} × {y} × {z}"));
+            if let Some((cells, x, y, z)) = selection_size(editor) {
+                ui.label(format!("{cells} cells · {x} × {y} × {z}"));
             } else {
                 ui.label("no selection");
             }
@@ -279,6 +285,7 @@ pub fn ui_system(
     mut render: ResMut<RenderState>,
     mut frame: ResMut<FrameRequest>,
     cameras: Query<(&PanOrbitCamera, &GlobalTransform)>,
+    mut palette_dialog: ResMut<crate::file_dialog::PaletteDialog>,
 ) -> Result {
     let texture_id = contexts.image_id(&mini.image);
     let Ok(ctx) = contexts.ctx_mut() else {
@@ -373,10 +380,20 @@ pub fn ui_system(
                         .desired_width(f32::INFINITY),
                 );
                 info(ui, "Palette (palette.json)", "Read-only material menu exported by the game. IDs are opaque bytes and are re-resolved on load.");
-                ui.add(
-                    egui::TextEdit::singleline(&mut editor.palette_path)
-                        .desired_width(f32::INFINITY),
-                );
+                ui.horizontal(|ui| {
+                    let choose_width = 82.0;
+                    ui.add(
+                        egui::TextEdit::singleline(&mut editor.palette_path)
+                            .desired_width((ui.available_width() - choose_width).max(80.0)),
+                    );
+                    if ui
+                        .button("Choose…")
+                        .on_hover_text("Browse for palette.json (or the game's voxpad_palette.json).")
+                        .clicked()
+                    {
+                        palette_dialog.open_from(&editor.palette_path);
+                    }
+                });
                 info(ui, "Pack (.vxsp)", "The VXSP v1 stamp pack the game will load. Exported from the visible layer composite.");
                 ui.add(
                     egui::TextEdit::singleline(&mut editor.pack_path)
@@ -394,7 +411,7 @@ pub fn ui_system(
                         .on_hover_text("Replace the working palette. Existing voxels keep their slots until you reload the project, which re-resolves ids.")
                         .clicked()
                     {
-                        ops::load_palette_file(editor, &mut render);
+                        let _ = ops::load_palette_file(editor, &mut render);
                     }
                     if ui.button("Export").clicked() {
                         ops::export_pack(editor);
@@ -463,6 +480,8 @@ pub fn ui_system(
                 {
                     render.rebuild_all = true;
                 }
+                ui.checkbox(&mut editor.show_player_scale, "Player scale (16 × 32 × 8)")
+                    .on_hover_text("2 m player stand-in beside the volume: 16 wide × 32 tall × 8 deep voxels. Fixed world size for every workspace volume; chrome only, never exported.");
                 if ui
                     .button("Frame volume (F)")
                     .on_hover_text("Fit the camera to the visible composite.")
@@ -714,8 +733,8 @@ pub fn ui_system(
                     editor.mask.len()
                 ))
                 .on_hover_text("Total voxels across all layers; mask is the current edit allow-list size.");
-                if let Some((x, y, z)) = selection_size(editor) {
-                    ui.label(format!("selection {x} × {y} × {z}"));
+                if let Some((cells, x, y, z)) = selection_size(editor) {
+                    ui.label(format!("selection {cells} cells · {x} × {y} × {z}"));
                 } else {
                     ui.label("no selection");
                 }
@@ -797,8 +816,15 @@ pub fn ui_system(
                     .on_hover_text("Append an empty layer above the stack and make it active.")
                     .clicked()
                 {
-                    let name = editor.layers.next_layer_name();
-                    editor.layers.add_layer(name);
+                    if editor.layers.layers.len() >= voxpad_core::grid::LAYER_MAX {
+                        editor.status.error(format!(
+                            "Layer cap reached ({} layers max).",
+                            voxpad_core::grid::LAYER_MAX
+                        ));
+                    } else {
+                        let name = editor.layers.next_layer_name();
+                        editor.layers.add_layer(name);
+                    }
                 }
                 ui.horizontal(|ui| {
                     ui.label("Active name")
@@ -913,12 +939,15 @@ pub fn ui_system(
                 });
         });
 
+    crate::file_dialog::draw_palette_dialog(ctx, editor, &mut render, &mut palette_dialog);
+
     // ---- Canvas input gate ---------------------------------------------
     gate.canvas_rect = canvas;
     let pointer = ctx.input(|input| input.pointer.interact_pos());
-    gate.pointer_over_ui =
-        ctx.is_pointer_over_egui() || pointer.is_none_or(|point| !canvas.contains(point));
-    gate.wants_keyboard = ctx.egui_wants_keyboard_input();
+    gate.pointer_over_ui = palette_dialog.is_open()
+        || ctx.is_pointer_over_egui()
+        || pointer.is_none_or(|point| !canvas.contains(point));
+    gate.wants_keyboard = palette_dialog.is_open() || ctx.egui_wants_keyboard_input();
 
     Ok(())
 }

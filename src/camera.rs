@@ -4,7 +4,6 @@ use crate::state::{Editor, UiGate};
 use bevy::camera::visibility::RenderLayers;
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::prelude::*;
-use bevy_egui::PrimaryEguiContext;
 use bevy_panorbit_camera::PanOrbitCamera;
 use voxpad_core::project::CameraPose;
 
@@ -31,9 +30,8 @@ pub fn spawn_editor_camera(mut commands: Commands, editor: Res<Editor>) {
         },
         Tonemapping::None,
         DebandDither::Disabled,
-        RenderLayers::from_layers(&[0, 2]),
+        RenderLayers::from_layers(&[0, 2, 3]),
         Transform::from_translation(focus + offset).looking_at(focus, Vec3::Y),
-        PrimaryEguiContext,
         PanOrbitCamera {
             focus,
             radius: Some(radius),

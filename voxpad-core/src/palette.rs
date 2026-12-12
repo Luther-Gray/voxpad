@@ -24,7 +24,7 @@ pub struct Material {
     pub id: String,
     pub identifier: u8,
     pub phase: Phase,
-    pub ramp: [[u8; 3]; 5],
+    pub ramp: Vec<[u8; 3]>,
     pub transparency: f32,
     pub glow: f32,
     pub glow_color: [u8; 3],
@@ -33,10 +33,33 @@ pub struct Material {
 }
 
 impl Material {
-    /// `ramp[2]` (t = 0.5) is the flat/base color for distance rendering and
-    /// UI swatches that need a single color.
+    /// Uniform-tone ramp sample, linear between adjacent stops. The palette
+    /// loader guarantees at least two stops.
+    pub fn sample_ramp(&self, t: f32) -> [u8; 3] {
+        let stops = self.ramp.len();
+        if stops == 0 {
+            return [0, 0, 0];
+        }
+        if stops == 1 {
+            return self.ramp[0];
+        }
+        let t = t.clamp(0.0, 1.0);
+        let scaled = t * (stops - 1) as f32;
+        let index = (scaled.floor() as usize).min(stops - 1);
+        let next = (index + 1).min(stops - 1);
+        let frac = scaled - index as f32;
+        let a = self.ramp[index];
+        let b = self.ramp[next];
+        [
+            (a[0] as f32 + (b[0] as f32 - a[0] as f32) * frac).round() as u8,
+            (a[1] as f32 + (b[1] as f32 - a[1] as f32) * frac).round() as u8,
+            (a[2] as f32 + (b[2] as f32 - a[2] as f32) * frac).round() as u8,
+        ]
+    }
+
+    /// Mid-ramp (t = 0.5) base colour used when light preview is off.
     pub fn base_color(&self) -> [u8; 3] {
-        self.ramp[2]
+        self.sample_ramp(0.5)
     }
 }
 
@@ -123,7 +146,7 @@ struct MaterialFile {
     id: String,
     identifier: u8,
     phase: Phase,
-    ramp: [[u8; 3]; 5],
+    ramp: Vec<[u8; 3]>,
     #[serde(default)]
     transparency: f32,
     #[serde(default)]
@@ -177,6 +200,13 @@ pub fn parse_palette_json(bytes: &[u8]) -> Result<Palette, FormatError> {
     for (index, material) in file.materials.iter().enumerate() {
         if material.id.is_empty() {
             errors.push(format!("material #{index} has an empty id"));
+        }
+        if material.ramp.len() < 2 {
+            errors.push(format!(
+                "material {:?} ramp has {} sample(s); at least 2 are required",
+                material.id,
+                material.ramp.len()
+            ));
         }
         if let Some((_, count)) = seen_identifiers
             .iter_mut()
@@ -330,10 +360,27 @@ mod tests {
         assert_eq!(palette.slot_of_id("TestMoss"), Some(1));
         assert_eq!(palette.slot_of_id("testmoss"), None, "ids are byte-exact");
         assert_eq!(
-            palette.material(2).unwrap().ramp[2],
+            palette.material(2).unwrap().base_color(),
             [100, 100, 100],
-            "ramp[2] is the flat/base color"
+            "mid-ramp is the flat/base color"
         );
+    }
+
+    #[test]
+    fn variable_length_ramps_are_sampled_uniformly() {
+        let json = r#"
+        { "format": "voxpad-palette/1", "materials": [
+          { "id": "Air", "identifier": 0, "phase": "PASSABLE", "ramp": [[0,0,0],[0,0,0]] },
+          { "id": "Two", "identifier": 1, "phase": "SOLID", "ramp": [[0,0,0],[100,200,50]] }
+        ] }
+        "#;
+        let palette = parse_palette_json(json.as_bytes()).unwrap();
+        let material = palette.material(1).unwrap();
+        assert_eq!(material.sample_ramp(0.0), [0, 0, 0]);
+        assert_eq!(material.sample_ramp(0.5), [50, 100, 25]);
+        assert_eq!(material.sample_ramp(1.0), [100, 200, 50]);
+        assert_eq!(material.sample_ramp(-1.0), [0, 0, 0]);
+        assert_eq!(material.sample_ramp(2.0), [100, 200, 50]);
     }
 
     #[test]

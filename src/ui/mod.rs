@@ -15,6 +15,7 @@ use voxpad_core::pack::{
     FLAG_NO_COLLISION, FLAG_REQUIRES_GROUND_SUPPORT, FLAG_ROTATABLE,
 };
 use voxpad_core::project::CameraPose;
+use voxpad_core::light::LIGHT_MAX;
 use voxpad_core::sculpt::SculptMode;
 use voxpad_core::shapes::ShapeKind;
 
@@ -23,16 +24,17 @@ struct SwatchInfo {
     id: String,
     identifier: u8,
     phase: String,
-    ramp: [[u8; 3]; 5],
+    ramp: Vec<[u8; 3]>,
 }
 
 fn swatch(ui: &mut egui::Ui, info: &SwatchInfo, selected: bool) -> bool {
     let size = egui::vec2(26.0, 26.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let painter = ui.painter();
+    let stops = info.ramp.len().max(1);
     for (index, &[r, g, b]) in info.ramp.iter().enumerate() {
-        let t0 = index as f32 / 5.0;
-        let t1 = (index + 1) as f32 / 5.0;
+        let t0 = index as f32 / stops as f32;
+        let t1 = (index + 1) as f32 / stops as f32;
         let strip = egui::Rect::from_min_max(
             egui::pos2(rect.left(), rect.top() + rect.height() * t0),
             egui::pos2(rect.right(), rect.top() + rect.height() * t1),
@@ -431,7 +433,7 @@ pub fn ui_system(
                         id: material.id.clone(),
                         identifier: material.identifier,
                         phase: format!("{:?}", material.phase),
-                        ramp: material.ramp,
+                        ramp: material.ramp.clone(),
                     })
                     .collect();
                 ui.horizontal_wrapped(|ui| {
@@ -455,8 +457,8 @@ pub fn ui_system(
                         .on_hover_text("Mirror across the XY centre plane.");
                 });
                 if ui
-                    .checkbox(&mut editor.lighting, "Per-face shading (preview only)")
-                    .on_hover_text("Flat per-face preview shading. It is never written to projects or packs.")
+                    .checkbox(&mut editor.lighting, "Light preview (per-face shading)")
+                    .on_hover_text("Preview-only illumination from the palette ramp plus the lights below. Never written to projects' voxels or to packs; off = flat unlit swatch colours.")
                     .changed()
                 {
                     render.rebuild_all = true;
@@ -468,6 +470,112 @@ pub fn ui_system(
                 {
                     frame.pending = true;
                     frame.pose = None;
+                }
+
+                ui.separator();
+                ui.heading("Lights")
+                    .on_hover_text("Preview-only lights. The voxels shade themselves through their palette ramp; lights are stored in the project but never in the stamp pack.");
+                let focus = pose.map_or([32.0, 32.0, 32.0], |camera| camera.target);
+                let mut light_changed = false;
+                let mut light_dragging = false;
+                if ui
+                    .button("Add light at focus")
+                    .on_hover_text("Add a light at the camera focus (maximum 8 per project).")
+                    .clicked()
+                {
+                    match crate::lights::add_light_at_focus(editor, focus) {
+                        Ok(id) => {
+                            editor.status.info(format!("Added light #{id} at focus"));
+                            editor.lighting = true;
+                            light_changed = true;
+                        }
+                        Err(message) => editor.status.error(message),
+                    }
+                }
+                ui.label(format!("lights: {} of {}", editor.lights.len(), LIGHT_MAX))
+                    .on_hover_text("Lights are preview-only and capped at LIGHT_MAX = 8.");
+                ui.label(
+                    egui::RichText::new("Viewport: drag the gold cube to slide; drag a coloured arrow to move along X/Y/Z.")
+                        .small()
+                        .weak(),
+                )
+                .on_hover_text("Light chrome draws on top of the model, so it stays visible and draggable even when the light is inside geometry.");
+                let mut remove_light: Option<u8> = None;
+                let mut index = 0;
+                let mut count = editor.lights.len();
+                while index < count {
+                    let light = &mut editor.lights[index];
+                    let id = light.id;
+                    ui.push_id(("voxpad-light", id), |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(&mut light.enabled, "on")
+                                .on_hover_text("Include this light in the preview.")
+                                .changed()
+                            {
+                                light_changed = true;
+                            }
+                            let color = ui
+                                .color_edit_button_srgb(&mut light.tint)
+                                .on_hover_text("Light tint. Tint is preview-only.");
+                            if color.changed() {
+                                light_changed = true;
+                            }
+                            light_dragging |= color.dragged();
+                            ui.label(format!("#{id}"));
+                            if ui
+                                .small_button("Del")
+                                .on_hover_text("Delete this light.")
+                                .clicked()
+                            {
+                                remove_light = Some(id);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            for (axis, label) in ["x", "y", "z"].iter().enumerate() {
+                                ui.label(*label);
+                                let response = ui.add(
+                                    egui::DragValue::new(&mut light.position[axis])
+                                        .speed(0.1)
+                                        .range(-1024.0..=1024.0),
+                                );
+                                if response.changed() {
+                                    light_changed = true;
+                                }
+                                light_dragging |= response.dragged();
+                            }
+                        });
+                        let intensity = ui.add(
+                            egui::Slider::new(&mut light.intensity, 0.0..=4.0).text("intensity"),
+                        );
+                        if intensity.changed() {
+                            light_changed = true;
+                        }
+                        light_dragging |= intensity.dragged();
+                        let radius = ui.add(
+                            egui::Slider::new(&mut light.radius, 1.0..=128.0).text("radius"),
+                        );
+                        if radius.changed() {
+                            light_changed = true;
+                        }
+                        light_dragging |= radius.dragged();
+                    });
+                    if remove_light == Some(id) {
+                        editor.lights.remove(index);
+                        count = editor.lights.len();
+                        light_changed = true;
+                    } else {
+                        index += 1;
+                    }
+                }
+                if light_changed {
+                    render.relight_pending = true;
+                }
+                if light_dragging || editor.dragging_any_light() {
+                    render.relight_dragging = true;
+                } else if render.relight_dragging {
+                    render.relight_dragging = false;
+                    render.relight_pending = true;
                 }
 
                 ui.separator();
@@ -541,18 +649,27 @@ pub fn ui_system(
                 ui.label(format!("current: {:?}", editor.layers.dims()))
                     .on_hover_text("Current project dimensions (all axes chunk-aligned).");
 
-                if let Some(detail) = editor.error_detail.clone() {
+                if editor.error_detail.is_some() || editor.light_notice.is_some() {
                     ui.separator();
                     egui::CollapsingHeader::new("Problems")
                         .default_open(true)
                         .show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .max_height(180.0)
-                                .show(ui, |ui| {
-                                    ui.label(detail);
-                                });
+                            if let Some(notice) = editor.light_notice.clone() {
+                                ui.label(
+                                    egui::RichText::new(notice)
+                                        .color(egui::Color32::from_rgb(255, 190, 100)),
+                                );
+                            }
+                            if let Some(detail) = editor.error_detail.clone() {
+                                egui::ScrollArea::vertical()
+                                    .max_height(180.0)
+                                    .show(ui, |ui| {
+                                        ui.label(detail);
+                                    });
+                            }
                             if ui.button("Dismiss").clicked() {
                                 editor.clear_error();
+                                editor.light_notice = None;
                             }
                         });
                 }
@@ -698,7 +815,10 @@ pub fn ui_system(
     // ---- Floating tool dock (primary tool surface, draggable) -----------
     egui::Window::new("Tool dock")
         .id(egui::Id::new("voxpad-tool-dock"))
-        .default_pos(egui::pos2(canvas.right() - 235.0, canvas.top() + 52.0))
+        .default_pos(egui::pos2(
+            canvas.right() - 235.0,
+            (canvas.top() + 170.0).min((canvas.bottom() - 220.0).max(canvas.top() + 20.0)),
+        ))
         .default_width(200.0)
         .resizable(false)
         .collapsible(false)
@@ -740,18 +860,14 @@ pub fn ui_system(
                         .on_hover_text("Undo the last stroke (Ctrl+Z).")
                         .clicked()
                     {
-                        if editor.stroke_active {
-                            editor.history.end();
-                            editor.stroke_active = false;
-                        }
-                        editor.history.undo(&mut editor.layers);
+                        crate::tools::undo_once(editor);
                     }
                     if ui
                         .button(format!("Redo ({})", editor.history.redo_len()))
                         .on_hover_text("Redo the last undone stroke (Ctrl+Y or Ctrl+Shift+Z).")
                         .clicked()
                     {
-                        editor.history.redo(&mut editor.layers);
+                        crate::tools::redo_once(editor);
                     }
                 });
             });

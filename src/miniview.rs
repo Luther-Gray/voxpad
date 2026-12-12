@@ -4,6 +4,7 @@
 
 use crate::render::RenderState;
 use crate::state::Editor;
+use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ImageRenderTarget, RenderTarget};
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::prelude::*;
@@ -16,6 +17,8 @@ use bevy_egui::{EguiTextureHandle, EguiUserTextures};
 pub struct MiniView {
     pub image: Handle<Image>,
     pub camera: Entity,
+    /// Recompute the hero angle on the next active frame (once per dirty batch).
+    pub reframe: bool,
 }
 
 pub fn setup_mini_view(
@@ -75,6 +78,7 @@ pub fn setup_mini_view(
                 .looking_at(center, Vec3::Y),
             Tonemapping::None,
             DebandDither::Disabled,
+            RenderLayers::layer(0),
             MiniCamera,
         ))
         .id();
@@ -82,6 +86,7 @@ pub fn setup_mini_view(
     commands.insert_resource(MiniView {
         image: image_handle,
         camera,
+        reframe: true,
     });
 }
 
@@ -91,7 +96,7 @@ pub struct MiniCamera;
 pub fn mini_view_tick_system(
     mut render: ResMut<RenderState>,
     editor: Res<Editor>,
-    mini: Res<MiniView>,
+    mut mini: ResMut<MiniView>,
     mut cameras: Query<(&mut Camera, &mut Transform), With<MiniCamera>>,
 ) {
     let Ok((mut camera, mut transform)) = cameras.get_mut(mini.camera) else {
@@ -103,8 +108,13 @@ pub fn mini_view_tick_system(
         return;
     }
     render.mini_dirty = render.mini_dirty.saturating_sub(1);
+    if !mini.reframe {
+        return;
+    }
+    mini.reframe = false;
 
-    // Re-frame the hero angle against the visible composite.
+    // Re-frame the hero angle against the visible composite once per dirty
+    // batch; the remaining active frames just re-render the same view.
     let dims = editor.layers.dims();
     let composite = editor.layers.composite();
     let (center, extent) = match composite.tight_bounds() {

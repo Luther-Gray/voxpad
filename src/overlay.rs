@@ -4,11 +4,21 @@
 
 use crate::gizmo::GizmoState;
 use crate::state::{Editor, UiGate};
+use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
 use glam::IVec3;
 use voxpad_core::picking::Hit;
 
-fn draw_box(gizmos: &mut Gizmos, min: Vec3, max: Vec3, color: Color) {
+#[derive(Default, Reflect, GizmoConfigGroup)]
+pub struct OverlayGizmos;
+
+pub fn configure_overlay_gizmos(mut store: ResMut<GizmoConfigStore>) {
+    let (config, _) = store.config_mut::<OverlayGizmos>();
+    config.render_layers = RenderLayers::layer(3);
+    config.line.width = 1.5;
+}
+
+fn draw_box(gizmos: &mut Gizmos<OverlayGizmos>, min: Vec3, max: Vec3, color: Color) {
     let corners = [
         Vec3::new(min.x, min.y, min.z),
         Vec3::new(max.x, min.y, min.z),
@@ -49,7 +59,7 @@ fn target_cell(hit: Hit) -> IVec3 {
 }
 
 pub fn draw_editor_overlays(
-    mut gizmos: Gizmos,
+    mut gizmos: Gizmos<OverlayGizmos>,
     editor: Res<Editor>,
     gate: Res<UiGate>,
     gizmo: Res<GizmoState>,
@@ -153,7 +163,7 @@ pub fn draw_editor_overlays(
         }
     }
 
-    if !gate.pointer_over_ui && !gizmo.over_gizmo && !gizmo.dragging {
+    if !gate.pointer_over_ui && !gizmo.over_gizmo && !gizmo.dragging && !editor.dragging_any_light() {
         if let Some(hit) = editor.last_hit {
             let cell = crate::tools::cursor_cell(&editor, hit);
             let min = cell.as_vec3() - Vec3::splat(0.035);
@@ -215,6 +225,28 @@ pub fn draw_editor_overlays(
             anchor.as_vec3() + Vec3::splat(0.5),
             target_cell(hit).as_vec3() + Vec3::splat(0.5),
             Color::srgb(0.95, 0.85, 0.3),
+        );
+    }
+
+    // Light markers: crosshair on the overlay layer; the emissive cube itself
+    // is a mesh entity synchronised by the light-marker system.
+    for light in &editor.lights {
+        let centre = light.position_vec();
+        let color = Color::srgb(
+            light.tint[0] as f32 / 255.0,
+            light.tint[1] as f32 / 255.0,
+            light.tint[2] as f32 / 255.0,
+        );
+        let alpha = if light.enabled { 1.0 } else { 0.3 };
+        let color = color.with_alpha(alpha);
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            gizmos.line(centre - axis * 0.55, centre + axis * 0.55, color);
+        }
+        draw_box(
+            &mut gizmos,
+            centre - Vec3::splat(0.18),
+            centre + Vec3::splat(0.18),
+            color,
         );
     }
 }

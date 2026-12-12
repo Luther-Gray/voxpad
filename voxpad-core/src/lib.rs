@@ -12,6 +12,7 @@ pub mod chunk;
 pub mod grid;
 pub mod history;
 pub mod io_util;
+pub mod light;
 pub mod mesh;
 pub mod pack;
 pub mod palette;

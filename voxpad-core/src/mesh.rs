@@ -10,17 +10,24 @@ use block_mesh::{
     RIGHT_HANDED_Y_UP_CONFIG,
 };
 use crate::chunk::CHUNK_I;
+use crate::light::{
+    bucket_for, illumination_bucket, merge_key, split_merge_key, EmissiveIndex, Light, AMBIENT,
+    FACE_DIRS,
+};
 use glam::IVec3;
 
 const PAD: usize = 34;
 type PadShape = ConstShape3u32<34, 34, 34>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct SlotVoxel(u8);
+struct KeyVoxel {
+    slot: u8,
+    key: u16,
+}
 
-impl BlockVoxel for SlotVoxel {
+impl BlockVoxel for KeyVoxel {
     fn get_visibility(&self) -> VoxelVisibility {
-        if self.0 == 0 {
+        if self.slot == 0 {
             VoxelVisibility::Empty
         } else {
             VoxelVisibility::Opaque
@@ -28,11 +35,11 @@ impl BlockVoxel for SlotVoxel {
     }
 }
 
-impl MergeVoxel for SlotVoxel {
-    type MergeValue = u8;
+impl MergeVoxel for KeyVoxel {
+    type MergeValue = u16;
 
     fn merge_value(&self) -> Self::MergeValue {
-        self.0
+        self.key
     }
 }
 
@@ -41,6 +48,10 @@ pub struct FaceQuad {
     pub corners: [[f32; 3]; 4],
     pub normal: [f32; 3],
     pub slot: u8,
+    /// Illumination bucket 0..=15. Always 0 on the lighting-off path.
+    pub bucket: u8,
+    /// Owning cell in world coordinates (the quad's minimum voxel).
+    pub cell: IVec3,
     /// Six indices into the four corners, wound for the face direction.
     pub indices: [u32; 6],
 }
@@ -50,26 +61,12 @@ fn padded_index(x: i32, y: i32, z: i32) -> usize {
     x as usize + PAD * (y as usize + PAD * z as usize)
 }
 
-/// Mesh one chunk, reading slots through `read` (which may composite layers).
-pub fn mesh_chunk<F>(read: F, coord: IVec3) -> Vec<FaceQuad>
-where
-    F: Fn(IVec3) -> u8,
-{
+fn greedy_to_quads(voxels: &[KeyVoxel], coord: IVec3, lit: bool) -> Vec<FaceQuad> {
     let origin = coord * CHUNK_I;
-    let mut voxels = [SlotVoxel(0); PadShape::SIZE as usize];
-    for z in 0..PAD as i32 {
-        for y in 0..PAD as i32 {
-            for x in 0..PAD as i32 {
-                let world = origin + IVec3::new(x - 1, y - 1, z - 1);
-                voxels[padded_index(x, y, z)] = SlotVoxel(read(world));
-            }
-        }
-    }
-
     let mut buffer = GreedyQuadsBuffer::new(voxels.len());
     let faces = RIGHT_HANDED_Y_UP_CONFIG.faces;
     greedy_quads(
-        &voxels,
+        voxels,
         &PadShape {},
         [0; 3],
         [33; 3],
@@ -81,15 +78,18 @@ where
     for (group, face) in buffer.quads.groups.iter().zip(faces.iter()) {
         let normals = face.quad_mesh_normals();
         for quad in group {
-            // The quad's minimum lies inside the interior, so this sample is
-            // the merge value shared by the whole quad.
             let minimum = quad.minimum;
-            let slot = voxels[padded_index(
+            let key = voxels[padded_index(
                 minimum[0] as i32,
                 minimum[1] as i32,
                 minimum[2] as i32,
             )]
-            .0;
+            .key;
+            let (slot, bucket) = if lit {
+                split_merge_key(key)
+            } else {
+                (key as u8, 0)
+            };
             if slot == 0 {
                 continue;
             }
@@ -104,11 +104,95 @@ where
                 corners,
                 normal: normals[0],
                 slot,
+                bucket,
+                cell: origin
+                    + IVec3::new(
+                        minimum[0] as i32 - 1,
+                        minimum[1] as i32 - 1,
+                        minimum[2] as i32 - 1,
+                    ),
                 indices: face.quad_mesh_indices(0),
             });
         }
     }
     quads
+}
+
+/// Mesh one chunk with the slot-only merge path (lighting off). This is the
+/// regression-pinned path: adding Phase 8 must not change its quad output.
+pub fn mesh_chunk<F>(read: F, coord: IVec3) -> Vec<FaceQuad>
+where
+    F: Fn(IVec3) -> u8,
+{
+    let origin = coord * CHUNK_I;
+    let mut voxels = [KeyVoxel { slot: 0, key: 0 }; PadShape::SIZE as usize];
+    for z in 0..PAD as i32 {
+        for y in 0..PAD as i32 {
+            for x in 0..PAD as i32 {
+                let world = origin + IVec3::new(x - 1, y - 1, z - 1);
+                let slot = read(world);
+                voxels[padded_index(x, y, z)] = KeyVoxel {
+                    slot,
+                    key: u16::from(slot),
+                };
+            }
+        }
+    }
+    greedy_to_quads(&voxels, coord, false)
+}
+
+/// Mesh one chunk with per-voxel illumination buckets. `lights` should be the
+/// enabled set (the app uses the slot-only path when this is empty).
+pub fn mesh_chunk_lit<F, G>(
+    read: F,
+    glow: G,
+    coord: IVec3,
+    lights: &[Light],
+    emissive: &EmissiveIndex,
+    bounds: (IVec3, IVec3),
+) -> Vec<FaceQuad>
+where
+    F: Fn(IVec3) -> u8,
+    G: Fn(u8) -> f32,
+{
+    let origin = coord * CHUNK_I;
+    let read_solid = |cell: IVec3| read(cell) != 0;
+    let ambient_bucket = bucket_for(AMBIENT);
+    let mut voxels = [KeyVoxel { slot: 0, key: 0 }; PadShape::SIZE as usize];
+    for z in 0..PAD as i32 {
+        for y in 0..PAD as i32 {
+            for x in 0..PAD as i32 {
+                let world = origin + IVec3::new(x - 1, y - 1, z - 1);
+                let slot = read(world);
+                let key = if slot == 0 {
+                    0
+                } else {
+                    let exposed = FACE_DIRS.iter().any(|direction| {
+                        let neighbour = world + *direction;
+                        let outside =
+                            neighbour.cmplt(bounds.0).any() || neighbour.cmpgt(bounds.1).any();
+                        outside || !read_solid(neighbour)
+                    });
+                    let bucket = if exposed {
+                        illumination_bucket(
+                            world,
+                            slot,
+                            bounds,
+                            &read_solid,
+                            &glow,
+                            lights,
+                            emissive,
+                        )
+                    } else {
+                        ambient_bucket
+                    };
+                    merge_key(slot, bucket)
+                };
+                voxels[padded_index(x, y, z)] = KeyVoxel { slot, key };
+            }
+        }
+    }
+    greedy_to_quads(&voxels, coord, true)
 }
 
 /// Flat per-face preview shading (C7). Never written to any file.
@@ -144,12 +228,13 @@ pub struct MeshArrays {
     pub indices: Vec<u32>,
 }
 
-/// Turn quads into vertex arrays. `color_of` maps a palette slot to its
-/// base sRGB color (ramp[2] in the editor).
+/// Turn quads into vertex arrays. `color_of` maps `(slot, bucket)` to its
+/// sRGB preview color; lighting-off callers ignore the bucket and use the
+/// mid-ramp base colour.
 pub fn build_arrays(
     quads: &[FaceQuad],
     shaded: bool,
-    color_of: impl Fn(u8) -> [u8; 3],
+    color_of: impl Fn(u8, u8) -> [u8; 3],
 ) -> MeshArrays {
     let mut arrays = MeshArrays::default();
     arrays.positions.reserve(quads.len() * 4);
@@ -160,7 +245,7 @@ pub fn build_arrays(
     for quad in quads {
         let base = arrays.positions.len() as u32;
         let shade = if shaded { face_shade(quad.normal) } else { 1.0 };
-        let [r, g, b] = color_of(quad.slot);
+        let [r, g, b] = color_of(quad.slot, quad.bucket);
         let color = [
             srgb_to_linear(r as f32 / 255.0 * shade),
             srgb_to_linear(g as f32 / 255.0 * shade),
@@ -200,7 +285,7 @@ mod tests {
         grid.set(IVec3::new(5, 5, 5), 1);
         let quads = mesh_grid(&grid, IVec3::ZERO);
         assert_eq!(quads.len(), 6);
-        let arrays = build_arrays(&quads, true, |_| [128, 128, 128]);
+        let arrays = build_arrays(&quads, true, |_, _| [128, 128, 128]);
         assert_eq!(arrays.positions.len(), 24);
         assert_eq!(arrays.indices.len(), 36);
         assert_eq!(arrays.normals.len(), 24);
@@ -250,8 +335,8 @@ mod tests {
         let mut grid = VoxelGrid::new([64, 64, 64]);
         grid.set(IVec3::new(1, 2, 3), 2);
         let quads = mesh_grid(&grid, IVec3::ZERO);
-        let lit = build_arrays(&quads, true, |_| [200, 100, 50]);
-        let unlit = build_arrays(&quads, false, |_| [200, 100, 50]);
+        let lit = build_arrays(&quads, true, |_, _| [200, 100, 50]);
+        let unlit = build_arrays(&quads, false, |_, _| [200, 100, 50]);
         assert_eq!(lit.positions, unlit.positions);
         assert_eq!(lit.indices, unlit.indices);
         assert_ne!(lit.colors, unlit.colors);
@@ -266,5 +351,73 @@ mod tests {
     #[test]
     fn chunk_volume_constant_is_32_cubed() {
         assert_eq!(crate::chunk::CHUNK_VOL, 32 * 32 * 32);
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn geometry(quads: &[FaceQuad]) -> Vec<([[f32; 3]; 4], [f32; 3], [u32; 6])> {
+        quads
+            .iter()
+            .map(|quad| (quad.corners, quad.normal, quad.indices))
+            .collect()
+    }
+
+    #[test]
+    fn lit_path_with_no_lights_keeps_the_same_geometry() {
+        let mut grid = VoxelGrid::new([64, 64, 64]);
+        grid.set(IVec3::new(4, 0, 4), 1);
+        grid.set(IVec3::new(5, 0, 4), 1);
+        let plain = mesh_grid(&grid, IVec3::ZERO);
+        let lit = mesh_chunk_lit(
+            |cell| grid.get(cell),
+            |_| 0.0,
+            IVec3::ZERO,
+            &[],
+            &EmissiveIndex::empty(),
+            (IVec3::ZERO, IVec3::splat(63)),
+        );
+        assert_eq!(geometry(&plain), geometry(&lit));
+        assert!(lit.iter().all(|quad| quad.bucket == bucket_for(AMBIENT)));
+    }
+
+    #[test]
+    fn shadow_boundary_splits_a_greedy_quad() {
+        let mut grid = VoxelGrid::new([32, 32, 32]);
+        grid.set(IVec3::new(4, 0, 4), 1);
+        grid.set(IVec3::new(5, 0, 4), 1);
+        // Occlude the left cell's top face only.
+        grid.set(IVec3::new(4, 3, 4), 1);
+        let light = Light {
+            id: 0,
+            position: [4.5, 10.0, 4.5],
+            tint: [255, 255, 255],
+            intensity: 1.0,
+            radius: 40.0,
+            enabled: true,
+        };
+        let quads = mesh_chunk_lit(
+            |cell| grid.get(cell),
+            |_| 0.0,
+            IVec3::ZERO,
+            &[light],
+            &EmissiveIndex::empty(),
+            (IVec3::ZERO, IVec3::splat(31)),
+        );
+        let top = quads
+            .iter()
+            .filter(|quad| {
+                quad.normal == [0.0, 1.0, 0.0]
+                    && quad.corners.iter().all(|corner| corner[1] < 1.5)
+            })
+            .count();
+        assert_eq!(top, 2, "shadow boundary must split the merged top face");
+        let buckets: Vec<u8> = quads
+            .iter()
+            .filter(|quad| {
+                quad.normal == [0.0, 1.0, 0.0]
+                    && quad.corners.iter().all(|corner| corner[1] < 1.5)
+            })
+            .map(|quad| quad.bucket)
+            .collect();
+        assert_ne!(buckets[0], buckets[1]);
     }
 }

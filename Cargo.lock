@@ -4743,8 +4743,6 @@ dependencies = [
  "bevy_egui",
  "bevy_panorbit_camera",
  "glam 0.33.12",
- "serde",
- "serde_json",
  "voxpad-core",
 ]
 

@@ -183,6 +183,42 @@ fn end_stroke(editor: &mut Editor) {
     editor.stroke_active = false;
 }
 
+/// Undo with a loud status line when the stroke's layer was removed.
+pub fn undo_once(editor: &mut Editor) {
+    if editor.stroke_active {
+        end_stroke(editor);
+    }
+    if let Some(layer) = editor.history.top_undo_layer() {
+        if layer >= editor.layers.layers.len() {
+            editor
+                .status
+                .error("Undo rejected: the stroke belongs to a layer that no longer exists.");
+            return;
+        }
+    }
+    if editor.history.undo(&mut editor.layers) {
+        editor.status.info("Undo");
+    } else {
+        editor.status.info("Nothing to undo");
+    }
+}
+
+pub fn redo_once(editor: &mut Editor) {
+    if let Some(layer) = editor.history.top_redo_layer() {
+        if layer >= editor.layers.layers.len() {
+            editor
+                .status
+                .error("Redo rejected: the stroke belongs to a layer that no longer exists.");
+            return;
+        }
+    }
+    if editor.history.redo(&mut editor.layers) {
+        editor.status.info("Redo");
+    } else {
+        editor.status.info("Nothing to redo");
+    }
+}
+
 fn clamp_axis(value: i32, dim: u16) -> i32 {
     value.clamp(0, dim as i32 - 1)
 }
@@ -343,18 +379,13 @@ pub fn tool_input_system(
     if !gate.wants_keyboard {
         if ctrl {
             if keys.just_pressed(KeyCode::KeyZ) {
-                if editor.stroke_active {
-                    end_stroke(editor);
-                }
-                if editor.history.undo(&mut editor.layers) {
-                    editor.status.info("Undo");
-                    render.mini_dirty = render.mini_dirty.max(2);
+                if shift {
+                    redo_once(editor);
+                } else {
+                    undo_once(editor);
                 }
             } else if keys.just_pressed(KeyCode::KeyY) {
-                if editor.history.redo(&mut editor.layers) {
-                    editor.status.info("Redo");
-                    render.mini_dirty = render.mini_dirty.max(2);
-                }
+                redo_once(editor);
             } else if keys.just_pressed(KeyCode::KeyS) {
                 let pose = cameras
                     .single()
@@ -462,7 +493,10 @@ pub fn tool_input_system(
         return;
     };
 
-    let blocked = gate.pointer_over_ui || gizmo.over_gizmo || gizmo.dragging;
+    let blocked = gate.pointer_over_ui
+        || gizmo.over_gizmo
+        || gizmo.dragging
+        || editor.dragging_any_light();
     let hit = do_pick(editor, ray.origin, *ray.direction);
     if !blocked {
         editor.last_hit = hit;

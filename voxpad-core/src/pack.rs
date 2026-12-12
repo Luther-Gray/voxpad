@@ -147,7 +147,9 @@ pub fn encode_stamp(stamp: &ExportStamp, palette: &Palette) -> Result<Vec<u8>, F
         body.u16(record.cell[1]);
         body.u16(record.cell[2]);
         body.u8(slot_to_index[&record.material_slot]);
-        body.u8(record.normal);
+        // v1 writer contract: stored-normal authoring is deferred, so the
+        // byte is always zero regardless of what a caller puts in the struct.
+        body.u8(0);
     }
 
     let mut out = ByteWriter::new();
@@ -655,6 +657,21 @@ mod tests {
         let reencoded = encode_stamp(&golden_stamp(), &palette).unwrap();
         assert_eq!(bytes, reencoded, "encode must be byte-identical");
         assert_eq!(bytes.len(), 118);
+    }
+
+    #[test]
+    fn writer_force_zeroes_stored_normals() {
+        let palette = test_palette();
+        let mut stamp = golden_stamp();
+        for record in &mut stamp.records {
+            record.normal = 255;
+        }
+        let bytes = encode_stamp(&stamp, &palette).unwrap();
+        let pack = decode(&bytes, &palette).unwrap();
+        assert!(pack.stamps[0].records.iter().all(|record| record.normal == 0));
+        // Ignoring the field must produce exactly the same file as zero input.
+        let clean = encode_stamp(&golden_stamp(), &palette).unwrap();
+        assert_eq!(bytes, clean);
     }
 
     #[test]

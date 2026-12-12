@@ -6,7 +6,7 @@
 use crate::state::{Editor, UiGate};
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ScalingMode, Viewport};
-use bevy::core_pipeline::tonemapping::DebandDither;
+use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_panorbit_camera::PanOrbitCamera;
@@ -90,6 +90,7 @@ pub fn setup_gizmo(
         }),
         Transform::from_translation(Vec3::Z * 5.0).looking_at(Vec3::ZERO, Vec3::Y),
         RenderLayers::layer(GIZMO_LAYER),
+        Tonemapping::None,
         DebandDither::Disabled,
         GizmoCamera,
     ));

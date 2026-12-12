@@ -5,6 +5,7 @@ use bevy::prelude::*;
 use bevy_egui::egui;
 use voxpad_core::grid::LayerStack;
 use voxpad_core::history::History;
+use voxpad_core::light::{Light, LIGHT_MAX};
 use voxpad_core::mirror::Mirror;
 use voxpad_core::palette::{load_palette, demo_palette, Palette};
 use voxpad_core::sculpt::{SculptMode, SculptParams};
@@ -124,6 +125,17 @@ impl Status {
     }
 }
 
+/// An in-progress drag of a light along one world axis.
+#[derive(Clone, Copy, Debug)]
+pub struct LightAxisDrag {
+    pub id: u8,
+    pub axis: usize,
+    /// Light position when the drag started.
+    pub start: Vec3,
+    /// Axis parameter under the cursor when the drag started.
+    pub param: f32,
+}
+
 #[derive(Resource)]
 pub struct Editor {
     pub palette: Palette,
@@ -140,6 +152,13 @@ pub struct Editor {
     pub mask_mode: MaskMode,
     pub mask_anchor: Option<(IVec3, usize)>,
     pub mask_preview: Option<AabbSel>,
+    pub lights: Vec<Light>,
+    pub dragging_light: Option<u8>,
+    pub light_drag_normal: Vec3,
+    pub light_drag_point: Vec3,
+    pub light_drag_offset: Vec3,
+    pub light_axis_drag: Option<LightAxisDrag>,
+    pub light_notice: Option<String>,
     pub expanded_tool: Option<Tool>,
     pub shape_kind: ShapeKind,
     pub sculpt_mode: SculptMode,
@@ -196,6 +215,13 @@ impl Editor {
             mask_mode: MaskMode::Box,
             mask_anchor: None,
             mask_preview: None,
+            lights: Vec::new(),
+            dragging_light: None,
+            light_drag_normal: Vec3::Y,
+            light_drag_point: Vec3::ZERO,
+            light_drag_offset: Vec3::ZERO,
+            light_axis_drag: None,
+            light_notice: None,
             expanded_tool: Some(Tool::Brush),
             shape_kind: ShapeKind::Cube,
             sculpt_mode: SculptMode::BuildUp,
@@ -263,6 +289,29 @@ impl Editor {
         if !valid {
             self.material_slot = self.palette.paintable_slots().next().unwrap_or(0);
         }
+    }
+
+    /// True while any light is being dragged, freely or along one axis.
+    pub fn dragging_any_light(&self) -> bool {
+        self.dragging_light.is_some() || self.light_axis_drag.is_some()
+    }
+
+    pub fn next_light_id(&self) -> Option<u8> {
+        if self.lights.len() >= LIGHT_MAX {
+            return None;
+        }
+        (0..=u8::MAX).find(|id| !self.lights.iter().any(|light| light.id == *id))
+    }
+
+    pub fn add_light_at(&mut self, position: [f32; 3]) -> Option<u8> {
+        let id = self.next_light_id()?;
+        self.lights.push(Light {
+            id,
+            position,
+            ..Light::default()
+        });
+        self.lights.sort_by_key(|light| light.id);
+        Some(id)
     }
 }
 

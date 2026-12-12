@@ -15,6 +15,9 @@ pub fn new_project(editor: &mut Editor, render: &mut RenderState, frame: &mut Fr
     let dims = [editor.new_dims; 3];
     editor.layers = LayerStack::new(dims);
     editor.history.clear();
+    editor.lights.clear();
+    editor.dragging_light = None;
+    editor.light_axis_drag = None;
     editor.selection = None;
     editor.mask.clear();
     editor.mask_anchor = None;
@@ -48,6 +51,7 @@ pub fn save_project(editor: &mut Editor, camera: Option<CameraPose>) {
             palette_signature: editor.palette.identifier_signature().to_owned(),
         },
         layers: editor.layers.clone(),
+        lights: editor.lights.clone(),
         camera,
     };
     match core_save(std::path::Path::new(&editor.project_path), &project, &editor.palette) {
@@ -65,6 +69,9 @@ pub fn load_project(editor: &mut Editor, render: &mut RenderState, frame: &mut F
     ) {
         Ok(project) => {
             editor.layers = project.layers;
+            editor.lights = project.lights;
+            editor.dragging_light = None;
+            editor.light_axis_drag = None;
             editor.project_name = project.meta.name;
             editor.anchor = project.meta.anchor;
             editor.placement_flags = project.meta.placement_flags;

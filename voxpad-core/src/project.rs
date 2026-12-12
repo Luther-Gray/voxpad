@@ -8,12 +8,13 @@
 //!
 //! Required sections: `META` (RON), `VOXL` (composite of visible layers),
 //! `MATB` (saved slot -> opaque material id). Optional: `LAYR` (the layer
-//! stack; a v1-compatible extension documented in ROADMAP_NOTES.md) and
-//! `CAMR` (camera pose). Unknown tags are skipped on read.
+//! stack; a v1-compatible extension documented in ROADMAP_NOTES.md), `LIGH`
+//! (preview lights), and `CAMR` (camera pose). Unknown tags are skipped on read.
 
 use crate::chunk::{CHUNK_VOL};
 use crate::grid::{valid_dims, Layer, LayerStack, VoxelGrid};
 use crate::io_util::{atomic_write, ByteReader, ByteWriter, FormatError};
+use crate::light::{Light, LIGHT_MAX};
 use crate::palette::Palette;
 use glam::IVec3;
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,7 @@ const TAG_META: [u8; 4] = *b"META";
 const TAG_VOXL: [u8; 4] = *b"VOXL";
 const TAG_MATB: [u8; 4] = *b"MATB";
 const TAG_LAYR: [u8; 4] = *b"LAYR";
+const TAG_LIGH: [u8; 4] = *b"LIGH";
 const TAG_CAMR: [u8; 4] = *b"CAMR";
 const ZSTD_LEVEL: i32 = 3;
 
@@ -61,6 +63,7 @@ pub struct CameraPose {
 pub struct Project {
     pub meta: ProjectMeta,
     pub layers: LayerStack,
+    pub lights: Vec<Light>,
     pub camera: Option<CameraPose>,
 }
 
@@ -70,6 +73,7 @@ impl Project {
         Self {
             meta: ProjectMeta::new(name, dims, palette.identifier_signature()),
             layers: LayerStack::new(dims),
+            lights: Vec::new(),
             camera: None,
         }
     }
@@ -150,6 +154,28 @@ pub fn encode_project(project: &Project, palette: &Palette) -> Result<Vec<u8>, F
             Some(_) => {}
         }
     }
+
+    if project.lights.len() > LIGHT_MAX {
+        errors.push(format!(
+            "project has {} lights; the preview cap is {LIGHT_MAX}",
+            project.lights.len()
+        ));
+    }
+    let mut light_ids = BTreeSet::new();
+    for light in &project.lights {
+        if !light_ids.insert(light.id) {
+            errors.push(format!("duplicate light id {}", light.id));
+        }
+        if !light.intensity.is_finite() || light.intensity < 0.0 {
+            errors.push(format!("light {} has invalid intensity {}", light.id, light.intensity));
+        }
+        if !light.radius.is_finite() || light.radius < 0.0 {
+            errors.push(format!("light {} has invalid radius {}", light.id, light.radius));
+        }
+        if !light.position.iter().all(|value| value.is_finite()) {
+            errors.push(format!("light {} has a non-finite position", light.id));
+        }
+    }
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -188,6 +214,25 @@ pub fn encode_project(project: &Project, palette: &Palette) -> Result<Vec<u8>, F
     push_section(&mut out, TAG_VOXL, &voxl_payload);
     push_section(&mut out, TAG_MATB, &matb.finish());
     push_section(&mut out, TAG_LAYR, &layr.finish());
+    if !project.lights.is_empty() {
+        let mut lights = project.lights.clone();
+        lights.sort_by_key(|light| light.id);
+        let mut ligh = ByteWriter::new();
+        ligh.u16(lights.len() as u16);
+        for light in &lights {
+            ligh.u8(light.id);
+            for value in light.position {
+                ligh.f32(value);
+            }
+            for value in light.tint {
+                ligh.u8(value);
+            }
+            ligh.f32(light.intensity);
+            ligh.f32(light.radius);
+            ligh.u8(u8::from(light.enabled));
+        }
+        push_section(&mut out, TAG_LIGH, &ligh.finish());
+    }
     if let Some(camera) = project.camera {
         let mut camr = ByteWriter::new();
         for value in camera.position {
@@ -265,7 +310,10 @@ pub fn decode_project(bytes: &[u8], palette: &Palette) -> Result<Project, Format
                 break;
             }
         };
-        let known = [TAG_META, TAG_VOXL, TAG_MATB, TAG_LAYR, TAG_CAMR].contains(&tag);
+        let known = [
+            TAG_META, TAG_VOXL, TAG_MATB, TAG_LAYR, TAG_LIGH, TAG_CAMR,
+        ]
+        .contains(&tag);
         if known && sections.insert(tag, payload).is_some() {
             errors.push(format!("duplicate section {:?}", tag));
         }
@@ -353,6 +401,18 @@ pub fn decode_project(bytes: &[u8], palette: &Palette) -> Result<Project, Format
         None
     };
 
+    let lights = if let Some(ligh_payload) = sections.get(&TAG_LIGH) {
+        match decode_lights(ligh_payload) {
+            Ok(lights) => lights,
+            Err(err) => {
+                errors.merge(err);
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -360,6 +420,7 @@ pub fn decode_project(bytes: &[u8], palette: &Palette) -> Result<Project, Format
     Ok(Project {
         meta,
         layers,
+        lights,
         camera,
     })
 }
@@ -382,6 +443,68 @@ fn decode_camera(payload: &[u8]) -> Result<CameraPose, FormatError> {
         target: [reader.f32()?, reader.f32()?, reader.f32()?],
         radius: reader.f32()?,
     })
+}
+
+fn decode_lights(payload: &[u8]) -> Result<Vec<Light>, FormatError> {
+    let mut reader = ByteReader::new(payload);
+    let count = reader.u16()? as usize;
+    let mut errors = FormatError::default();
+    if count > LIGHT_MAX {
+        errors.push(format!(
+            "LIGH has {count} lights; the preview cap is {LIGHT_MAX}"
+        ));
+    }
+    let mut lights = Vec::with_capacity(count);
+    let mut ids = BTreeSet::new();
+    let mut previous_id: Option<u8> = None;
+    for index in 0..count {
+        let id = reader.u8()?;
+        if !ids.insert(id) {
+            errors.push(format!("LIGH duplicate light id {id}"));
+        }
+        if let Some(previous) = previous_id {
+            if id <= previous {
+                errors.push(format!(
+                    "LIGH lights must be in ascending id order: {previous} then {id}"
+                ));
+            }
+        }
+        previous_id = Some(id);
+        let position = [reader.f32()?, reader.f32()?, reader.f32()?];
+        let tint = [reader.u8()?, reader.u8()?, reader.u8()?];
+        let intensity = reader.f32()?;
+        let radius = reader.f32()?;
+        let flags = reader.u8()?;
+        if flags & !1 != 0 {
+            errors.push(format!(
+                "LIGH light #{index} sets reserved flag bits (0x{flags:02x})"
+            ));
+        }
+        if !intensity.is_finite() || intensity < 0.0 {
+            errors.push(format!("LIGH light {id} has invalid intensity {intensity}"));
+        }
+        if !radius.is_finite() || radius < 0.0 {
+            errors.push(format!("LIGH light {id} has invalid radius {radius}"));
+        }
+        if !position.iter().all(|value| value.is_finite()) {
+            errors.push(format!("LIGH light {id} has a non-finite position"));
+        }
+        lights.push(Light {
+            id,
+            position,
+            tint,
+            intensity,
+            radius,
+            enabled: flags & 1 != 0,
+        });
+    }
+    if !reader.eof() {
+        errors.push(format!(
+            "LIGH has {} trailing byte(s)",
+            reader.remaining()
+        ));
+    }
+    errors.into_result(lights)
 }
 
 fn decode_matb(
@@ -782,6 +905,24 @@ mod tests {
         Project {
             meta: ProjectMeta::new("Ruin", dims, palette.identifier_signature()),
             layers,
+            lights: vec![
+                Light {
+                    id: 0,
+                    position: [4.5, 12.0, 4.5],
+                    tint: [255, 240, 210],
+                    intensity: 1.0,
+                    radius: 32.0,
+                    enabled: true,
+                },
+                Light {
+                    id: 3,
+                    position: [20.0, 4.0, 20.0],
+                    tint: [80, 120, 255],
+                    intensity: 0.4,
+                    radius: 10.0,
+                    enabled: false,
+                },
+            ],
             camera: Some(CameraPose {
                 position: [1.0, 2.0, 3.0],
                 target: [4.0, 5.0, 6.0],
@@ -811,6 +952,7 @@ mod tests {
             2
         );
         assert_eq!(decoded.camera, project.camera);
+        assert_eq!(decoded.lights, project.lights);
         // Visible composite only contains the base layer.
         let composite = decoded.layers.composite();
         assert_eq!(composite.get(IVec3::new(1, 2, 3)), 1);
@@ -882,12 +1024,72 @@ mod tests {
     }
 
     #[test]
+    fn ligh_section_is_order_independent_and_capped() {
+        let palette = test_palette();
+        let normal = sample_project();
+        let mut reversed = sample_project();
+        reversed.lights.reverse();
+        assert_eq!(
+            encode_project(&normal, &palette).unwrap(),
+            encode_project(&reversed, &palette).unwrap()
+        );
+
+        let mut too_many = sample_project();
+        for id in 0..9u8 {
+            too_many.lights.push(Light {
+                id,
+                ..Light::default()
+            });
+        }
+        let err = encode_project(&too_many, &palette).unwrap_err();
+        assert!(err.offenders.iter().any(|o| o.contains("preview cap")));
+    }
+
+    #[test]
+    fn lights_never_change_pack_bytes() {
+        use crate::pack::{encode_stamp, ExportRecord, ExportStamp};
+        let palette = test_palette();
+
+        let stamp_for = |project: &Project| {
+            let composite = project.layers.composite();
+            let (min, max) = composite.tight_bounds().unwrap();
+            let extent = max - min + IVec3::ONE;
+            let records = composite
+                .occupied_sorted()
+                .into_iter()
+                .map(|(cell, slot)| {
+                    let local = cell - min;
+                    ExportRecord {
+                        cell: [local.x as u16, local.y as u16, local.z as u16],
+                        material_slot: slot,
+                        normal: 0,
+                    }
+                })
+                .collect();
+            let stamp = ExportStamp {
+                name: "TestRuin".to_owned(),
+                bounds: [extent.x as u16, extent.y as u16, extent.z as u16],
+                anchor: [0, 0, 0],
+                flags: 0,
+                records,
+            };
+            encode_stamp(&stamp, &palette).unwrap()
+        };
+
+        let with_lights = sample_project();
+        let mut without_lights = sample_project();
+        without_lights.lights.clear();
+        assert_eq!(stamp_for(&with_lights), stamp_for(&without_lights));
+    }
+
+    #[test]
     fn encode_is_independent_of_cell_insertion_order() {
         let palette = test_palette();
         let dims = [64, 64, 64];
         let mut a = Project {
             meta: ProjectMeta::new("Order", dims, palette.identifier_signature()),
             layers: LayerStack::new(dims),
+            lights: Vec::new(),
             camera: None,
         };
         a.layers.layers[0].grid.set(IVec3::new(1, 2, 3), 1);
@@ -895,6 +1097,7 @@ mod tests {
         let mut b = Project {
             meta: ProjectMeta::new("Order", dims, palette.identifier_signature()),
             layers: LayerStack::new(dims),
+            lights: Vec::new(),
             camera: None,
         };
         // Reverse order of insertion, and reverse key discovery.

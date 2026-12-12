@@ -200,10 +200,15 @@ impl History {
         let Some(stroke) = self.undo.pop() else {
             return false;
         };
-        if let Some(layer) = stack.layers.get_mut(stroke.layer) {
-            for delta in stroke.cells.iter().rev() {
-                layer.grid.set(delta.cell, delta.before);
-            }
+        let Some(layer) = stack.layers.get_mut(stroke.layer) else {
+            // Layer indices can shift on structural layer edits. Never consume
+            // a stroke we cannot apply; the UI clears history at those
+            // boundaries, but a stale entry must stay loud, not silently vanish.
+            self.undo.push(stroke);
+            return false;
+        };
+        for delta in stroke.cells.iter().rev() {
+            layer.grid.set(delta.cell, delta.before);
         }
         self.redo.push(stroke);
         true
@@ -213,10 +218,12 @@ impl History {
         let Some(stroke) = self.redo.pop() else {
             return false;
         };
-        if let Some(layer) = stack.layers.get_mut(stroke.layer) {
-            for delta in &stroke.cells {
-                layer.grid.set(delta.cell, delta.after);
-            }
+        let Some(layer) = stack.layers.get_mut(stroke.layer) else {
+            self.redo.push(stroke);
+            return false;
+        };
+        for delta in &stroke.cells {
+            layer.grid.set(delta.cell, delta.after);
         }
         self.undo.push(stroke);
         true
@@ -248,6 +255,14 @@ impl History {
     /// history at those boundaries. This helper is for tests and diagnostics.
     pub fn last_stroke(&self) -> Option<&Stroke> {
         self.undo.last()
+    }
+
+    pub fn top_undo_layer(&self) -> Option<usize> {
+        self.undo.last().map(|stroke| stroke.layer)
+    }
+
+    pub fn top_redo_layer(&self) -> Option<usize> {
+        self.redo.last().map(|stroke| stroke.layer)
     }
 }
 
@@ -395,5 +410,20 @@ mod tests {
         assert_eq!(stack.layers[0].grid.get(IVec3::ZERO), 1);
         history.undo(&mut stack);
         assert_eq!(stack.layers[0].grid.get(IVec3::ZERO), 0);
+    }
+
+    #[test]
+    fn undo_rejects_stroke_on_missing_layer_without_consuming_it() {
+        let mut stack = stack();
+        stack.add_layer("Upper");
+        let mut history = History::default();
+        history.begin(1);
+        history.record(&mut stack, IVec3::new(2, 0, 0), 3);
+        history.end();
+        assert!(stack.remove_layer(1));
+        let before = history.undo_len();
+        assert!(!history.undo(&mut stack));
+        assert_eq!(history.undo_len(), before);
+        assert!(!history.can_redo());
     }
 }

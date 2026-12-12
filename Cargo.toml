@@ -52,8 +52,6 @@ bevy.workspace = true
 bevy_egui.workspace = true
 bevy_panorbit_camera.workspace = true
 glam.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 
 [profile.dev]
 opt-level = 1

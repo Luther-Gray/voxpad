@@ -3,6 +3,7 @@
 
 mod camera;
 mod gizmo;
+mod lights;
 mod miniview;
 mod ops;
 mod overlay;
@@ -40,9 +41,15 @@ fn main() {
         })
         .insert_resource(render::RenderState {
             rebuild_all: false,
+            relight_ready: false,
             mini_dirty: 8,
+            relight_pending: false,
+            relight_dragging: false,
+            relight_cooldown: 0.0,
         })
         .init_resource::<render::RemeshQueue>()
+        .init_resource::<render::RelightCache>()
+        .init_gizmo_group::<overlay::OverlayGizmos>()
         .add_systems(
             Startup,
             (
@@ -51,6 +58,8 @@ fn main() {
                 render::setup_render,
                 gizmo::setup_gizmo,
                 miniview::setup_mini_view,
+                overlay::configure_overlay_gizmos,
+                lights::setup_light_markers,
             )
                 .chain(),
         )
@@ -59,13 +68,17 @@ fn main() {
             (
                 gizmo::update_gizmo_viewport,
                 gizmo::sync_gizmo_camera,
+                lights::sync_light_camera,
                 gizmo::gizmo_drag_system,
+                lights::light_marker_input_system,
                 tools::tool_input_system,
                 tools::clamp_camera_pitch,
                 camera::frame_view_system,
                 camera::adaptive_pan_system,
                 camera::gate_camera_input_system,
                 gizmo::gizmo_visual_system,
+                lights::sync_light_markers,
+                render::relight_throttle_system,
                 render::remesh_system,
                 render::update_hover_cursor_system,
                 miniview::mini_view_tick_system,

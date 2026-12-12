@@ -43,7 +43,7 @@ pub fn new_project(editor: &mut Editor, render: &mut RenderState, frame: &mut Fr
     frame.pose = None;
 }
 
-pub fn save_project(editor: &mut Editor, camera: Option<CameraPose>) {
+pub fn save_project(editor: &mut Editor, camera: Option<CameraPose>) -> bool {
     let project = Project {
         meta: ProjectMeta {
             name: editor.project_name.clone(),
@@ -57,14 +57,20 @@ pub fn save_project(editor: &mut Editor, camera: Option<CameraPose>) {
         camera,
     };
     match core_save(std::path::Path::new(&editor.project_path), &project, &editor.palette) {
-        Ok(()) => editor
-            .status
-            .info(format!("Saved {}", editor.project_path)),
-        Err(error) => editor.set_error(error),
+        Ok(()) => {
+            let path = editor.project_path.clone();
+            editor.note_recent_project(&path);
+            editor.status.info(format!("Saved {path}"));
+            true
+        }
+        Err(error) => {
+            editor.set_error(error);
+            false
+        }
     }
 }
 
-pub fn load_project(editor: &mut Editor, render: &mut RenderState, frame: &mut FrameRequest) {
+pub fn load_project(editor: &mut Editor, render: &mut RenderState, frame: &mut FrameRequest) -> bool {
     match core_load(
         std::path::Path::new(&editor.project_path),
         &editor.palette,
@@ -92,9 +98,10 @@ pub fn load_project(editor: &mut Editor, render: &mut RenderState, frame: &mut F
             editor.extrude_screen_step = Vec2::ZERO;
             editor.extrude_start_cursor = Vec2::ZERO;
             editor.ensure_valid_material();
+            let path = editor.project_path.clone();
+            editor.note_recent_project(&path);
             editor.status.info(format!(
-                "Loaded {} — {} layer(s), volume {:?}",
-                editor.project_path,
+                "Loaded {path} — {} layer(s), volume {:?}",
                 editor.layers.layers.len(),
                 editor.layers.dims()
             ));
@@ -102,19 +109,31 @@ pub fn load_project(editor: &mut Editor, render: &mut RenderState, frame: &mut F
             render.mini_dirty = 4;
             frame.pending = true;
             frame.pose = project.camera;
+            true
         }
-        Err(error) => editor.set_error(error),
+        Err(error) => {
+            editor.set_error(error);
+            false
+        }
     }
 }
 
 pub fn load_palette_file(editor: &mut Editor, render: &mut RenderState) -> bool {
-    match load_palette(std::path::Path::new(&editor.palette_path)) {
+    let mut loaded_path = editor.palette_path.clone();
+    match load_palette(std::path::Path::new(&loaded_path)) {
         Ok(palette) => {
             let count = palette.paintable_count();
+            // Keep a copy in the config palette library so the dock becomes a
+            // dynamic chooser; if copying fails, the original path still works.
+            if let Some(copy) = voxpad_core::config::ensure_library_copy(std::path::Path::new(&loaded_path)) {
+                loaded_path = copy.display().to_string();
+                editor.palette_path = loaded_path.clone();
+            }
             editor.palette = palette;
-            editor.palette_source = format!("Loaded {}", editor.palette_path);
+            editor.palette_source = format!("Loaded {loaded_path}");
             editor.ensure_valid_material();
             editor.error_detail = None;
+            editor.note_recent_palette(&loaded_path);
             editor.status.info(format!(
                 "Palette loaded: {count} paintable materials (of 255). Existing voxels keep their slots; reload the project to re-resolve material ids."
             ));
@@ -168,19 +187,19 @@ pub fn set_anchor_from_hit(editor: &mut Editor) {
 }
 
 /// Build and write a single-stamp pack from the visible composite.
-pub fn export_pack(editor: &mut Editor) {
+pub fn export_pack(editor: &mut Editor) -> bool {
     if editor.placement_flags & FLAG_RESERVED_MASK != 0 {
         editor
             .status
             .error("Placement flags contain reserved bits; clear them before exporting.");
-        return;
+        return false;
     }
     let composite = editor.layers.composite();
     let Some((min, max)) = composite.tight_bounds() else {
         editor
             .status
             .error("Export: the visible composite is empty; nothing to export.");
-        return;
+        return false;
     };
     let extent = max - min + IVec3::ONE;
     let bounds = [
@@ -194,7 +213,7 @@ pub fn export_pack(editor: &mut Editor) {
                 "Export: anchor_{axis_name} {} is outside tight bounds {}",
                 editor.anchor[axis], bounds[axis]
             ));
-            return;
+            return false;
         }
     }
 
@@ -225,7 +244,7 @@ pub fn export_pack(editor: &mut Editor) {
                 editor
                     .status
                     .error(format!("Cannot write {}: {err}", path.display()));
-                return;
+                return false;
             }
             let hash = u64::from_le_bytes(bytes[pack::HASH_RANGE].try_into().unwrap());
             let records = stamp.records.len();
@@ -236,8 +255,12 @@ pub fn export_pack(editor: &mut Editor) {
                 bytes.len()
             ));
             editor.clear_error();
+            true
         }
-        Err(error) => editor.set_error(error),
+        Err(error) => {
+            editor.set_error(error);
+            false
+        }
     }
 }
 

@@ -1,23 +1,58 @@
-//! Small dependency-free palette file browser.
+//! Dependency-free file browser used by the Files dock.
 //!
-//! Bevy/egui has no built-in file dialog and the project does not pin a native
-//! dialog crate, so this walks directories with `std::fs` and shows the result
-//! in an `egui::Window`. It lists directories and `.json` files; anything else
-//! can still be typed into the path field.
+//! Find a path with `std::fs`, hand the chosen path back to the caller, and let
+//! the caller run the matching `ops::` action. No native dialog crate is pinned.
 
-use crate::ops;
-use crate::render::RenderState;
-use crate::state::Editor;
 use bevy::prelude::*;
 use bevy_egui::egui;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DialogMode {
+    #[default]
+    Project,
+    Pack,
+    Palette,
+}
+
+impl DialogMode {
+    fn extension(self) -> &'static str {
+        match self {
+            DialogMode::Project => "voxpad",
+            DialogMode::Pack => "vxsp",
+            DialogMode::Palette => "json",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            DialogMode::Project => "Project",
+            DialogMode::Pack => "Export pack",
+            DialogMode::Palette => "Load palette",
+        }
+    }
+
+    fn matches(self, path: &Path) -> bool {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(self.extension()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileAction {
+    LoadProject,
+    SaveProject,
+    SavePack,
+    LoadPalette,
+}
+
 #[derive(Resource, Default)]
-pub struct PaletteDialog {
+pub struct FileDialog {
     open: bool,
+    mode: DialogMode,
     dir: PathBuf,
     dir_input: String,
-    manual: String,
+    path_input: String,
     error: Option<String>,
     entries: Vec<Entry>,
     selected: Option<PathBuf>,
@@ -30,16 +65,20 @@ struct Entry {
     is_dir: bool,
 }
 
-impl PaletteDialog {
+impl FileDialog {
     pub fn is_open(&self) -> bool {
         self.open
     }
 
-    /// Open at the parent directory of `path` (or the path itself if it is a
-    /// directory), preselecting the current palette path.
-    pub fn open_from(&mut self, path: &str) {
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    /// Open at the parent directory of `path`, preselecting it.
+    pub fn open_with(&mut self, mode: DialogMode, path: &str) {
         self.open = true;
-        self.manual = path.to_owned();
+        self.mode = mode;
+        self.path_input = path.to_owned();
         self.selected = None;
         self.error = None;
         let start = expand_tilde(path);
@@ -72,7 +111,7 @@ impl PaletteDialog {
                         continue;
                     }
                     let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-                    if !is_dir && !is_json(&entry.path()) {
+                    if !is_dir && !self.mode.matches(&entry.path()) {
                         continue;
                     }
                     self.entries.push(Entry {
@@ -93,14 +132,22 @@ impl PaletteDialog {
         }
         self.dir_input = self.dir.display().to_string();
     }
+
+    fn action_path(&self, mut path: PathBuf) -> Result<PathBuf, String> {
+        if path.is_dir() {
+            return Err("choose a file name, not a directory".to_owned());
+        }
+        if path.extension().is_none() {
+            path.set_extension(self.mode.extension());
+        }
+        if path.as_os_str().is_empty() {
+            return Err("enter a file path".to_owned());
+        }
+        Ok(path)
+    }
 }
 
-fn is_json(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-}
-
-/// Expand a leading `~` against `$HOME` (the only shell shortcut worth having).
+/// Expand a leading `~` against `$HOME`.
 fn expand_tilde(path: &str) -> PathBuf {
     let path = path.trim();
     if path == "~" {
@@ -116,20 +163,20 @@ fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-pub fn draw_palette_dialog(
+/// Draw the dialog. Returns the confirmed action and path; the caller runs it
+/// and closes the dialog on success.
+pub fn draw_file_dialog(
     ctx: &egui::Context,
-    editor: &mut Editor,
-    render: &mut RenderState,
-    dialog: &mut PaletteDialog,
-) {
+    dialog: &mut FileDialog,
+) -> Option<(FileAction, PathBuf)> {
     if !dialog.open {
-        return;
+        return None;
     }
     let mut open = dialog.open;
     let mut close = false;
-    let mut load_request: Option<PathBuf> = None;
+    let mut request: Option<(FileAction, PathBuf)> = None;
 
-    egui::Window::new("Load palette")
+    egui::Window::new(dialog.mode.title())
         .collapsible(false)
         .resizable(true)
         .default_width(620.0)
@@ -139,9 +186,11 @@ pub fn draw_palette_dialog(
         .open(&mut open)
         .show(ctx, |ui| {
             ui.label(
-                egui::RichText::new(
-                    "Directories and .json files are listed. Type any path in the File field.",
-                )
+                egui::RichText::new(match dialog.mode {
+                    DialogMode::Project => "Directories and .voxpad files are listed.",
+                    DialogMode::Pack => "Directories and .vxsp files are listed.",
+                    DialogMode::Palette => "Directories and .json files are listed.",
+                })
                 .small()
                 .weak(),
             );
@@ -166,11 +215,11 @@ pub fn draw_palette_dialog(
                 ui.colored_label(egui::Color32::from_rgb(255, 120, 110), error);
             }
             egui::ScrollArea::vertical()
-                .id_salt("palette-dialog-list")
+                .id_salt("file-dialog-list")
                 .max_height(250.0)
                 .show(ui, |ui| {
                     if dialog.entries.is_empty() {
-                        ui.weak("(no directories or .json files here)");
+                        ui.weak("(nothing here)");
                     }
                     for entry in dialog.entries.clone() {
                         let selected = dialog.selected.as_deref() == Some(entry.path.as_path());
@@ -185,11 +234,21 @@ pub fn draw_palette_dialog(
                                 dialog.set_dir(entry.path.clone());
                             } else {
                                 dialog.selected = Some(entry.path.clone());
-                                dialog.manual = entry.path.display().to_string();
+                                dialog.path_input = entry.path.display().to_string();
                             }
                         }
                         if response.double_clicked() && !entry.is_dir {
-                            load_request = Some(entry.path);
+                            match dialog.mode {
+                                DialogMode::Project => {
+                                    request = Some((FileAction::LoadProject, entry.path));
+                                }
+                                DialogMode::Palette => {
+                                    request = Some((FileAction::LoadPalette, entry.path));
+                                }
+                                DialogMode::Pack => {
+                                    dialog.path_input = entry.path.display().to_string();
+                                }
+                            }
                         }
                     }
                 });
@@ -197,11 +256,41 @@ pub fn draw_palette_dialog(
             ui.horizontal(|ui| {
                 ui.label("File:");
                 let width = (ui.available_width() - 44.0).max(180.0);
-                ui.add(egui::TextEdit::singleline(&mut dialog.manual).desired_width(width));
+                ui.add(egui::TextEdit::singleline(&mut dialog.path_input).desired_width(width));
             });
             ui.horizontal(|ui| {
-                if ui.button("Load palette").clicked() {
-                    load_request = Some(expand_tilde(&dialog.manual));
+                let path = expand_tilde(&dialog.path_input);
+                match dialog.mode {
+                    DialogMode::Project => {
+                        if ui.button("Load").clicked() {
+                            match dialog.action_path(path.clone()) {
+                                Ok(path) => request = Some((FileAction::LoadProject, path)),
+                                Err(error) => dialog.error = Some(error),
+                            }
+                        }
+                        if ui.button("Save as…").clicked() {
+                            match dialog.action_path(path.clone()) {
+                                Ok(path) => request = Some((FileAction::SaveProject, path)),
+                                Err(error) => dialog.error = Some(error),
+                            }
+                        }
+                    }
+                    DialogMode::Pack => {
+                        if ui.button("Export").clicked() {
+                            match dialog.action_path(path.clone()) {
+                                Ok(path) => request = Some((FileAction::SavePack, path)),
+                                Err(error) => dialog.error = Some(error),
+                            }
+                        }
+                    }
+                    DialogMode::Palette => {
+                        if ui.button("Load palette").clicked() {
+                            match dialog.action_path(path.clone()) {
+                                Ok(path) => request = Some((FileAction::LoadPalette, path)),
+                                Err(error) => dialog.error = Some(error),
+                            }
+                        }
+                    }
                 }
                 if ui.button("Cancel").clicked() {
                     close = true;
@@ -213,15 +302,7 @@ pub fn draw_palette_dialog(
         open = false;
     }
     dialog.open = open;
-
-    if let Some(path) = load_request {
-        editor.palette_path = path.display().to_string();
-        if ops::load_palette_file(editor, render) {
-            dialog.open = false;
-        } else if let Some(parent) = path.parent() {
-            dialog.set_dir(parent.to_path_buf());
-        }
-    }
+    request
 }
 
 #[cfg(test)]
@@ -229,11 +310,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn json_filter_is_case_insensitive() {
-        assert!(is_json(Path::new("palette.json")));
-        assert!(is_json(Path::new("PALETTE.JSON")));
-        assert!(!is_json(Path::new("palette.json.bak")));
-        assert!(!is_json(Path::new("palette")));
+    fn extension_filter_matches_case_insensitively() {
+        assert!(DialogMode::Project.matches(Path::new("a.voxpad")));
+        assert!(DialogMode::Pack.matches(Path::new("A.VXSP")));
+        assert!(DialogMode::Palette.matches(Path::new("PALETTE.JSON")));
+        assert!(!DialogMode::Project.matches(Path::new("a.json")));
     }
 
     #[test]
@@ -242,5 +323,17 @@ mod tests {
         assert_eq!(expand_tilde("~"), home);
         assert_eq!(expand_tilde("~/palettes/a.json"), home.join("palettes/a.json"));
         assert_eq!(expand_tilde("/tmp/~/a.json"), PathBuf::from("/tmp/~/a.json"));
+    }
+
+    #[test]
+    fn missing_extensions_are_added_for_saves() {
+        let dialog = FileDialog {
+            mode: DialogMode::Pack,
+            ..FileDialog::default()
+        };
+        assert_eq!(
+            dialog.action_path(PathBuf::from("/tmp/thing")).unwrap(),
+            PathBuf::from("/tmp/thing.vxsp")
+        );
     }
 }

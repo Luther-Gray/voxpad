@@ -9,6 +9,7 @@
 //! - Deterministic stamp packs (`VXSP` v1), fail-closed validation.
 
 pub mod chunk;
+pub mod config;
 pub mod grid;
 pub mod history;
 pub mod io_util;

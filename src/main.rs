@@ -51,7 +51,7 @@ fn main() {
         .init_resource::<render::RemeshQueue>()
         .init_resource::<render::RelightCache>()
         .init_resource::<overlay::SelectionOutline>()
-        .init_resource::<file_dialog::PaletteDialog>()
+        .init_resource::<file_dialog::FileDialog>()
         .init_gizmo_group::<overlay::OverlayGizmos>()
         .init_gizmo_group::<overlay::SelectionGizmos>()
         .init_gizmo_group::<overlay::BisectGizmos>()

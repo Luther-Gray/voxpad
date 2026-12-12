@@ -26,11 +26,21 @@ voxpad looks for the game's exported palette in this order:
 
 1. `$VOXPAD_PALETTE`
 2. `--palette PATH` (or `-p PATH`) on the command line
-3. `palette.json` / `voxpad_palette.json` in the working directory
-4. the same filenames next to the executable
-5. `~/.config/voxpad/palette.json` (or `$XDG_CONFIG_HOME/voxpad/palette.json`)
+3. the last palette you used (from `~/.config/voxpad/recent.ron`)
+4. any palette in `~/.config/voxpad/palettes/`
+5. `palette.json` / `voxpad_palette.json` in the working directory or next to the executable
 
-If no file is found it uses the built-in demo palette. If a file exists but is invalid, the Problems panel lists every issue instead of silently falling back. In the editor, the **Choose…** button next to the palette path opens a small file browser; **Load palette** applies the path you typed.
+If no file is found it uses the built-in demo palette. If a file exists but is invalid, the Problems panel lists every issue instead of silently falling back.
+
+The Files dock is the dynamic chooser:
+
+- **…** next to the project path opens a project browser with **Load** and **Save as…**
+- **…** next to the palette path opens the palette browser
+- **…** next to the pack path opens an export browser
+- **Recent** lists the last projects; **Library** lists palettes copied into `~/.config/voxpad/palettes`
+- choosing a palette copies it into the library (identical files share a copy; different content gets a short hash suffix, so nothing is clobbered)
+
+The browser is in-app and dependency-free. Projects/palettes are remembered in `~/.config/voxpad/recent.ron`; these files are editor-local and never part of a `.voxpad` project or a VXSP pack.
 
 ```sh
 voxpad --palette /path/to/voxpad_palette.json

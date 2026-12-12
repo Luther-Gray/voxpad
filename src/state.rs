@@ -241,6 +241,10 @@ pub struct Editor {
     pub project_path: String,
     pub palette_path: String,
     pub pack_path: String,
+    /// Most-recent-first project paths (persisted under ~/.config/voxpad).
+    pub recent_projects: Vec<String>,
+    /// Most-recent-first palette copies (persisted under ~/.config/voxpad).
+    pub recent_palettes: Vec<String>,
     /// Volume edge used by the New Project control (all axes equal).
     pub new_dims: u16,
     /// Anchor in the stamp's local frame (bounds-min origin).
@@ -310,6 +314,8 @@ impl Editor {
             project_path: "stamp.voxpad".to_owned(),
             palette_path: "palette.json".to_owned(),
             pack_path: "stamp.vxsp".to_owned(),
+            recent_projects: Vec::new(),
+            recent_palettes: Vec::new(),
             new_dims: 64,
             anchor: [0, 0, 0],
             placement_flags: 0,
@@ -383,6 +389,32 @@ impl Editor {
         self.set_selection(None);
         self.select_drag = None;
         self.move_anchor = None;
+    }
+
+    fn persist_recent(&self) {
+        let recent = voxpad_core::config::RecentFiles {
+            projects: self.recent_projects.clone(),
+            palettes: self.recent_palettes.clone(),
+        };
+        voxpad_core::config::save_recent(&recent);
+    }
+
+    pub fn note_recent_project(&mut self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        voxpad_core::config::note_recent(&mut self.recent_projects, &absolute);
+        self.persist_recent();
+    }
+
+    pub fn note_recent_palette(&mut self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        voxpad_core::config::note_recent(&mut self.recent_palettes, &absolute);
+        self.persist_recent();
     }
 
     /// Unlock/clear the bisect pivot and preview (tool switches, Esc, RMB).
@@ -476,6 +508,7 @@ fn palette_search_paths(
 }
 
 pub fn setup_editor(mut commands: Commands) {
+    let recent = voxpad_core::config::load_recent();
     let explicit = std::env::var_os("VOXPAD_PALETTE")
         .map(PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty())
@@ -488,13 +521,23 @@ pub fn setup_editor(mut commands: Commands) {
     let config = config_dir();
 
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(path) = &explicit {
-        candidates.push(path.clone());
-    }
-    for path in palette_search_paths(cwd.as_deref(), exe_dir.as_deref(), config.as_deref()) {
+    let push = |path: PathBuf, candidates: &mut Vec<PathBuf>| {
         if !candidates.contains(&path) {
             candidates.push(path);
         }
+    };
+    if let Some(path) = &explicit {
+        push(path.clone(), &mut candidates);
+    }
+    // The config palette library is the default source once it has entries.
+    for path in &recent.palettes {
+        push(PathBuf::from(path), &mut candidates);
+    }
+    for path in voxpad_core::config::palette_library() {
+        push(path, &mut candidates);
+    }
+    for path in palette_search_paths(cwd.as_deref(), exe_dir.as_deref(), config.as_deref()) {
+        push(path, &mut candidates);
     }
 
     let mut loaded: Option<(PathBuf, Palette)> = None;
@@ -558,6 +601,8 @@ pub fn setup_editor(mut commands: Commands) {
         editor
     };
 
+    editor.recent_projects = recent.projects;
+    editor.recent_palettes = recent.palettes;
     if editor.error_detail.is_none() {
         editor.status.info(editor.palette_source.clone());
     }

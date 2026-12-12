@@ -7,6 +7,7 @@ use crate::gizmo::GizmoState;
 use crate::miniview::MiniView;
 use crate::ops;
 use crate::render::RenderState;
+use crate::file_dialog::{DialogMode, FileAction};
 use crate::state::{Editor, MaskMode, Tool, UiGate};
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
@@ -305,7 +306,7 @@ pub fn ui_system(
     mut render: ResMut<RenderState>,
     mut frame: ResMut<FrameRequest>,
     cameras: Query<(&PanOrbitCamera, &GlobalTransform)>,
-    mut palette_dialog: ResMut<crate::file_dialog::PaletteDialog>,
+    mut file_dialog: ResMut<crate::file_dialog::FileDialog>,
 ) -> Result {
     let texture_id = contexts.image_id(&mini.image);
     let Ok(ctx) = contexts.ctx_mut() else {
@@ -394,36 +395,125 @@ pub fn ui_system(
                 ui.separator();
                 ui.heading("Files")
                     .on_hover_text("Native project, game palette and exported stamp-pack paths.");
+                let file_name = |path: &str| {
+                    std::path::Path::new(path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.to_owned())
+                };
                 info(ui, "Project (.voxpad)", "Tagged-section native project. Saves are atomic and byte-deterministic.");
-                ui.add(
-                    egui::TextEdit::singleline(&mut editor.project_path)
-                        .desired_width(f32::INFINITY),
-                );
-                info(ui, "Palette (palette.json)", "Read-only material menu exported by the game. IDs are opaque bytes and are re-resolved on load.");
                 ui.horizontal(|ui| {
-                    let choose_width = 82.0;
                     ui.add(
-                        egui::TextEdit::singleline(&mut editor.palette_path)
-                            .desired_width((ui.available_width() - choose_width).max(80.0)),
+                        egui::TextEdit::singleline(&mut editor.project_path)
+                            .desired_width((ui.available_width() - 34.0).max(80.0)),
                     );
                     if ui
-                        .button("Choose…")
-                        .on_hover_text("Browse for palette.json (or the game's voxpad_palette.json).")
+                        .button("…")
+                        .on_hover_text("Browse: load a project or save as a new one.")
                         .clicked()
                     {
-                        palette_dialog.open_from(&editor.palette_path);
+                        file_dialog.open_with(DialogMode::Project, &editor.project_path);
                     }
                 });
+                if !editor.recent_projects.is_empty() {
+                    let mut load_project: Option<String> = None;
+                    ui.horizontal(|ui| {
+                        ui.label("Recent:");
+                        egui::ComboBox::from_id_salt("recent-projects")
+                            .selected_text(file_name(&editor.project_path))
+                            .width(220.0)
+                            .show_ui(ui, |ui| {
+                                for path in editor.recent_projects.clone() {
+                                    if ui
+                                        .selectable_label(false, file_name(&path))
+                                        .on_hover_text(path.clone())
+                                        .clicked()
+                                    {
+                                        load_project = Some(path);
+                                    }
+                                }
+                            });
+                    });
+                    if let Some(path) = load_project {
+                        editor.project_path = path;
+                        ops::load_project(editor, &mut render, &mut frame);
+                    }
+                }
+
+                info(ui, "Palette (palette.json)", "Read-only material menu exported by the game. IDs are opaque bytes and are re-resolved on load.");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut editor.palette_path)
+                            .desired_width((ui.available_width() - 34.0).max(80.0)),
+                    );
+                    if ui
+                        .button("…")
+                        .on_hover_text("Browse for palette.json. Chosen palettes are copied into ~/.config/voxpad/palettes.")
+                        .clicked()
+                    {
+                        file_dialog.open_with(DialogMode::Palette, &editor.palette_path);
+                    }
+                });
+                let library = voxpad_core::config::palette_library();
+                if !library.is_empty() {
+                    let mut palettes: Vec<String> = editor.recent_palettes.clone();
+                    for path in &library {
+                        let path = path.display().to_string();
+                        if !palettes.contains(&path) {
+                            palettes.push(path);
+                        }
+                    }
+                    let mut load_palette: Option<String> = None;
+                    ui.horizontal(|ui| {
+                        ui.label("Library:");
+                        egui::ComboBox::from_id_salt("palette-library")
+                            .selected_text(file_name(&editor.palette_path))
+                            .width(220.0)
+                            .show_ui(ui, |ui| {
+                                for path in palettes {
+                                    if ui
+                                        .selectable_label(false, file_name(&path))
+                                        .on_hover_text(path.clone())
+                                        .clicked()
+                                    {
+                                        load_palette = Some(path);
+                                    }
+                                }
+                            });
+                    });
+                    if let Some(path) = load_palette {
+                        editor.palette_path = path;
+                        ops::load_palette_file(editor, &mut render);
+                    }
+                }
+
                 info(ui, "Pack (.vxsp)", "The VXSP v1 stamp pack the game will load. Exported from the visible layer composite.");
-                ui.add(
-                    egui::TextEdit::singleline(&mut editor.pack_path)
-                        .desired_width(f32::INFINITY),
-                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut editor.pack_path)
+                            .desired_width((ui.available_width() - 34.0).max(80.0)),
+                    );
+                    if ui
+                        .button("…")
+                        .on_hover_text("Browse for the pack destination.")
+                        .clicked()
+                    {
+                        file_dialog.open_with(DialogMode::Pack, &editor.pack_path);
+                    }
+                });
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Save").clicked() {
+                    if ui
+                        .button("Save")
+                        .on_hover_text("Save to the project path above (Ctrl+S).")
+                        .clicked()
+                    {
                         ops::save_project(editor, pose);
                     }
-                    if ui.button("Load").clicked() {
+                    if ui
+                        .button("Load")
+                        .on_hover_text("Load the project path above (Ctrl+O).")
+                        .clicked()
+                    {
                         ops::load_project(editor, &mut render, &mut frame);
                     }
                     if ui
@@ -431,9 +521,13 @@ pub fn ui_system(
                         .on_hover_text("Replace the working palette. Existing voxels keep their slots until you reload the project, which re-resolves ids.")
                         .clicked()
                     {
-                        let _ = ops::load_palette_file(editor, &mut render);
+                        ops::load_palette_file(editor, &mut render);
                     }
-                    if ui.button("Export").clicked() {
+                    if ui
+                        .button("Export")
+                        .on_hover_text("Write the pack path above (Ctrl+E).")
+                        .clicked()
+                    {
                         ops::export_pack(editor);
                     }
                 });
@@ -959,15 +1053,38 @@ pub fn ui_system(
                 });
         });
 
-    crate::file_dialog::draw_palette_dialog(ctx, editor, &mut render, &mut palette_dialog);
+    if let Some((action, path)) = crate::file_dialog::draw_file_dialog(ctx, &mut file_dialog) {
+        let path = path.display().to_string();
+        let success = match action {
+            FileAction::LoadProject => {
+                editor.project_path = path;
+                ops::load_project(editor, &mut render, &mut frame)
+            }
+            FileAction::SaveProject => {
+                editor.project_path = path;
+                ops::save_project(editor, pose)
+            }
+            FileAction::SavePack => {
+                editor.pack_path = path;
+                ops::export_pack(editor)
+            }
+            FileAction::LoadPalette => {
+                editor.palette_path = path;
+                ops::load_palette_file(editor, &mut render)
+            }
+        };
+        if success {
+            file_dialog.close();
+        }
+    }
 
     // ---- Canvas input gate ---------------------------------------------
     gate.canvas_rect = canvas;
     let pointer = ctx.input(|input| input.pointer.interact_pos());
-    gate.pointer_over_ui = palette_dialog.is_open()
+    gate.pointer_over_ui = file_dialog.is_open()
         || ctx.is_pointer_over_egui()
         || pointer.is_none_or(|point| !canvas.contains(point));
-    gate.wants_keyboard = palette_dialog.is_open() || ctx.egui_wants_keyboard_input();
+    gate.wants_keyboard = file_dialog.is_open() || ctx.egui_wants_keyboard_input();
 
     Ok(())
 }
